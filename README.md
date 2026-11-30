@@ -11,19 +11,18 @@ of copy-pasted commands — every phase has an apply script, a diagnostic script
 and a guardrail test, and every mistake found on the live system is recorded with
 its cause and regression test.
 
-**Completed (Phases 0–5):** host hardening, storage provisioning, user isolation,
+**Completed (Phases 0–6):** host hardening, storage provisioning, user isolation,
 LiteLLM proxy, Hermes agent, KVM guest provisioning, the full media stack with VPN
 kill switch, Jellyfin 12.4 upgrade, Latin-American Spanish subtitle policy,
 media normalizer (one audio track / Spanish-only subtitles), qBittorrent
-integration, and all family-facing items (CA import, Jellyfin users, Jellyseerr
-requests, TV playback). The stack is operationally live and all §10g done
-criteria are satisfied.
+integration, all family-facing items (CA import, Jellyfin users, Jellyseerr
+requests, TV playback), and the Phase 6 Telegram media assistant
+(`/opt/media-assistant`) with request-state notifications, live since 2026-11-30.
+The stack is operationally live and all §10g done criteria are satisfied.
 
-**Not yet started (Phases 6–8):** Phase 6 — Python Telegram front-door and media
-extraction pipeline (`/opt/media-assistant`) with request-state notifications;
-Phase 7 — end-to-end integration testing and operational runbook; Phase 8 —
-documentation, backup, and private GitHub deployment. These are planned and
-specified but not implemented.
+**Not yet started (Phases 7–8):** Phase 7 — end-to-end integration testing and
+operational runbook; Phase 8 — documentation, backup, and private GitHub
+deployment. These are planned and specified but not implemented.
 
 The point of the project is that someone else can follow the same phases on their
 own hardware and end up with the same result — including knowing **why** each
@@ -39,7 +38,7 @@ awkward decision was made.
 | 3 | Local AI service (LiteLLM pin, model routing) | done |
 | 4 | Hermes agent (pinned commit + manifest) | done |
 | 5 | Media stack: Jellyfin, Jellyseerr, Radarr, Prowlarr, qBittorrent behind gluetun | **done** |
-| 6 | Python Telegram front-door & media extraction pipeline (`/opt/media-assistant`) | not started |
+| 6 | Python Telegram front-door & media extraction pipeline (`/opt/media-assistant`) | **done** |
 | 7 | End-to-end integration testing & operational runbook | not started |
 | 8 | Documentation, backup & private GitHub deployment | in progress |
 
@@ -60,6 +59,12 @@ one audio track / Spanish-only subtitles before it is served. See
 | `phase5_diag.sh` | Read-only diagnostics (`VERIFY_FAILS=0` or it tells you why). |
 | `phase5_guardrail_test.sh` | The regression suite for the phase-5 scripts. |
 | `phase5_compose.yaml` | The stack definition (pinned images, VM-only port publishing, VPN kill switch). |
+| `media_assistant.py` | Phase 6 Telegram daemon (stdlib-only): allowlisted chat, Hermes NL extraction, Radarr/Sonarr/qBt state machine. |
+| `phase6_apply.sh` | Phase 6 idempotent apply: daemon install, `media-assistant.service`, normalizer-log sync timer, `.env` key harvest. Fail-closed. |
+| `phase6_diag.sh` | Phase 6 read-only diagnostics (`VERIFY_FAILS=0` or it tells you why). |
+| `phase6_guardrail_test.sh` | The regression suite for the phase-6 scripts. |
+| `phase6_step1_install.sh` | Installs the canonical root-owned phase-6 copies under `/usr/local/sbin/phase6/`. |
+| `skills/go-model-router/` | The `go-model-router` skill (model routing spec). Lives in the global OpenCode config (`~/.config/opencode/skills/go-model-router/`), not in this repo; referenced by AGENTS.md Rule 4. |
 | `qbt_admin.sh`, `jellyfin_admin.sh`, `bazarr_policy.sh`, `bazarr_status.sh`, `library_status.sh`, `check_normalize.sh`, `diagnose_*.sh` | Day-2 helpers. Each has a header explaining what it will and will not touch. |
 | `tests/` | **Offline** mock suites for the helpers — no VM, no network, no credentials. |
 
@@ -82,6 +87,10 @@ sudo bash phase4_apply.sh && sudo bash phase4_diag.sh
 # Phase 5: media stack
 bash phase5_guardrail_test.sh && sudo bash phase5_step1_install.sh
 sudo bash /usr/local/sbin/phase5/phase5_apply.sh && sudo bash /usr/local/sbin/phase5/phase5_diag.sh
+# Phase 6: Telegram media assistant
+bash phase6_guardrail_test.sh && sudo bash phase6_step1_install.sh
+# fill TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_IDS in /opt/media-assistant/.env
+sudo bash /usr/local/sbin/phase6/phase6_apply.sh && sudo bash /usr/local/sbin/phase6/phase6_diag.sh
 ```
 
 Then follow `phase5_manual_steps.md` Step 10 for the parts that need a human.
@@ -113,6 +122,7 @@ See `QUICKSTART.md` for the full topology, safety rules, and day-2 helpers.
 # offline helper suites
 python3 tests/test_library_status.py
 python3 tests/test_bz.py && python3 tests/test_jf.py && python3 tests/test_rd.py && python3 tests/test_qbt.py && python3 tests/test_qbt_pw.py
+python3 tests/test_media_assistant.py
 
 # the mandatory change protocol (AGENTS.md Rule 3)
 bash -n phase5_apply.sh phase5_diag.sh phase5_guardrail_test.sh
@@ -120,6 +130,13 @@ bash phase5_guardrail_test.sh        # want VERIFY_FAILS=0
 sudo bash phase5_step1_install.sh
 sudo bash /usr/local/sbin/phase5/phase5_apply.sh
 sudo bash /usr/local/sbin/phase5/phase5_diag.sh
+
+# phase 6 (Telegram media assistant)
+bash -n phase6_apply.sh phase6_diag.sh phase6_guardrail_test.sh
+bash phase6_guardrail_test.sh        # want VERIFY_FAILS=0
+sudo bash phase6_step1_install.sh
+sudo bash /usr/local/sbin/phase6/phase6_apply.sh
+sudo bash /usr/local/sbin/phase6/phase6_diag.sh
 ```
 
 Any edit to `phase5_compose.yaml`, `phase5_apply.sh`, `phase5_diag.sh` or

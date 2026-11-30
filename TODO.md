@@ -412,7 +412,9 @@ stream — but it is no longer the blocker.
 - [ ] Extra indexers for coverage (1337x is a dead domain — `1337x.to` NXDOMAIN;
       don't chase mirrors).
 
-## Phase 6 — Hermes request notifications (spec of record; implement later)
+## Phase 6 — IMPLEMENTED & LIVE (2026-11-30)
+
+Spec of record for the Hermes request notifications, now implemented and live.
 
 Recorded 2026-11-18 at the owner's request. Scope: when a movie is **requested**,
 the assistant must report three milestones — **found on qBittorrent**,
@@ -458,6 +460,8 @@ apply): `RADARR_URL` / `RADARR_API_KEY`, `BAZARR_URL` / `BAZARR_API_KEY`,
 qBt API key) to that same harvest when Phase 6 starts. Never echo values.
 
 ## Done (for context)
+
+- [x] Phase 6 — COMPLETE (2026-11-30): Telegram media assistant daemon live; media-assistant.service + media-normalize-sync.timer active; VERIFY_FAILS=0 on apply/diag/guardrail; 88 offline tests pass; Telegram → Hermes → Radarr end-to-end verified.
 
 - [x] **Phase 5 — COMPLETE (2026-11-26).** All §10g done criteria satisfied:
       requested movie downloaded, hardlinked, playable in Jellyfin; family UI

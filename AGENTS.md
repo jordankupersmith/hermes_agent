@@ -150,3 +150,13 @@ from each unit's **current run**, so a later `Started` supersedes them; a unit
 that never did start stays visible (and its listener probe fails). Both retry
 loops are deliberately not rate-limited (`StartLimitIntervalSec=0`), because the
 default limit could leave discovery / the family UI dead until reboot.
+
+## Rule 4 — model routing (`go-model-router`)
+
+Every session in this repository must follow `go-model-router`:
+
+- **Plan mode:** call `skill(id="go-model-router")` and run `usage.sh` before presenting any plan (including git/commit/release plans). Include a Routed Subtask Table (`Task ID | Subtask | Matrix Row | Intrinsic Tier | Routed Tier | Recommended Model | Fallback Model`) in every plan.
+- **Build mode:** dispatch every subtask via `subagent(agent="general", model="opencode-go/<Recommended model from table>", description="...", prompt="...")`. Use `agent="explore"` for read-only scouts.
+- **Never** pass `exec-cheap`, `exec-mid`, or `exec-premium` as the `agent` parameter — OpenCode only accepts `general` or `explore`.
+- **No mid-plan orchestrator drift:** never fall back to direct `write`/`edit`/`shell` edits in the main session after an early subtask finishes or if a dispatch errors; fix the dispatch and re-dispatch.
+- **Post-compaction:** if `<skill_content name="go-model-router">` is not in active context (e.g. after a `<conversation-checkpoint>`), call the skill and run `usage.sh` before any plan or build output.

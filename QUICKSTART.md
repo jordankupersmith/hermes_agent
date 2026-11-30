@@ -102,6 +102,36 @@ The stack is operational when all of these hold:
 4. qBittorrent reports `Connected` (not `Firewalled`), AirVPN test-open on
    port 37686 is green.
 
+## Phase 6 — Telegram media assistant
+
+The assistant (`media_assistant.py`, installed to `/opt/media-assistant`) takes
+requests from an allowlisted Telegram chat, extracts the title with Hermes, and
+reports request-state milestones (found → downloading → ready) back to the
+requesting chat. It is live as of 2026-11-30.
+
+```bash
+bash phase6_guardrail_test.sh                    # offline gate: want VERIFY_FAILS=0
+sudo bash phase6_step1_install.sh                # canonical copies under /usr/local/sbin/phase6/
+```
+
+Before applying, create a Telegram bot with @BotFather and fill these two keys in
+`/opt/media-assistant/.env` (root-only; never paste the values into logs or chat):
+
+- `TELEGRAM_BOT_TOKEN` — the token from @BotFather.
+- `TELEGRAM_ALLOWED_IDS` — comma-separated numeric Telegram user IDs allowed to
+  use the bot. Nobody else gets a response.
+
+Then apply and diagnose:
+
+```bash
+sudo bash /usr/local/sbin/phase6/phase6_apply.sh     # harvests API keys, starts media-assistant.service
+sudo bash /usr/local/sbin/phase6/phase6_diag.sh      # want VERIFY_FAILS=0
+```
+
+Apply gates the daemon's auto-start on both Telegram keys being present, and it
+keeps `media-normalize-sync.timer` running so the assistant can see normalizer
+progress. The offline suite is `python3 tests/test_media_assistant.py` (88 tests).
+
 ## Topology
 
 Two machines are assumed:
@@ -146,4 +176,3 @@ defence-in-depth, not the security property itself.
 - `PROJECT_MEMORY.md` §2a — version-pairing invariant.
 - `phase5_manual_steps.md` Step 10 — operator runbook.
 - `AGENTS.md` Rule 3 — change protocol for script edits.
-path="/home/jordan/Documents/SystemBuild/QUICKSTART.md"
