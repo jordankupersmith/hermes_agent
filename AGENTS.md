@@ -79,6 +79,14 @@ the only one. So:
   *The Breakfast Club*, *Ferris Bueller's Day Off* and *Project Hail Mary* are
   in that state on purpose. **Do not re-download or re-remux them** to add
   subtitles; Bazarr covers them with the external file.
+- The owner removed *The Breakfast Club* (Radarr id 3) and *Ferris Bueller's
+  Day Off* (Radarr id 2) on **2026-12-03** to free disk space. They are gone from
+  `/data/media/movies` and are now `hasFile=false` **and `monitored=false`** (set
+  via `PUT /api/v3/movie/editor`, HTTP 202, read back). This is the **intended
+  state, not a missing-file fault**. Do **not** re-download, re-import,
+  re-monitor or "restore" them; do not treat their absent files as a diag
+  failure; and do not "fix" their missing subtitles. The 0-subtitle history
+  therefore now applies to *Project Hail Mary* alone.
 
 That means a 43 GB remux becoming a **~32 GB** single-audio MKV is **expected**
 (the video stream is copied byte-for-byte — only the extra audio and non-Spanish

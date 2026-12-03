@@ -217,6 +217,36 @@ Details: manual **Step 10** (10a–10i).
       Evidence it is needed: the exact case already happened. *LA BOLA NEGRA* had 0
       releases on 2026-12-02 and was on YTS about 19 h later, on 2026-12-03, where
       Radarr found it with no human action.
+- [ ] **A supported deletion path, so removing a title cannot leave the stack lying to itself.**
+      Owner request 2026-12-03, after deleting *Ferris Bueller's Day Off* (Radarr
+      id 2) and *The Breakfast Club* (id 3) by hand to free space: the files went
+      away, Radarr logged `movieFileDeleted` and reported `hasFile=false` but left
+      both `monitored=true`, Jellyfin kept stale entries until a scan, the assistant
+      still had no idea, and the planned daily 04:00 search would have quietly
+      re-downloaded both. The manual repair was a single
+      `PUT /api/v3/movie/editor {"movieIds":[2,3],"monitored":false}` (202, then a
+      read-back) — one API call plus a mental note, which is exactly the kind of
+      state drift a script should own.
+      Add `media_remove.sh "<title>"`, plan by default and `--apply` to write:
+      resolve the Radarr/Sonarr id, print what will change (size on disk,
+      monitored/hasFile, matching qBittorrent torrent, assistant `media_requests`
+      row, Jellyfin item), then on apply — stop and delete the torrent with its
+      files, delete the movie file through Radarr (`DELETE /api/v3/moviefile/<id>`)
+      or the whole entry (`DELETE /api/v3/movie/<id>?deleteFiles=true&
+      addImportExclusion=true`, so lists and a future search cannot re-add it),
+      unmonitor when only the file goes, remove or hide the Jellyfin item, and mark
+      the assistant row so a `ready` request is not re-announced and a reconciler
+      cannot flip it back.
+      Expose it to Hermes as one tool with an explicit confirmation step: a cheap
+      model may *propose* a deletion by printing the plan, but the write happens
+      only on an operator `--apply`/yes, and the script — never the model — resolves
+      and prints the ids it matched.
+      Pin the end state in the script's own offline suite rather than in diag: a
+      file-only delete must leave `monitored=false`, a full delete must leave no
+      movie entry plus an import exclusion, and a torrent must be gone. A diag rule
+      "hasFile=false implies monitored=false" would be wrong — a legitimately wanted
+      movie is exactly that state while it waits.
+      Deletion must never be a bare `rm`: that is what produced this item.
 - [ ] **Store all media files in camelCase with no spaces (naming policy).**
       Owner request 2026-12-02: library files and folders should use camelCase
       with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
