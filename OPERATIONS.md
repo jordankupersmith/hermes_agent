@@ -488,7 +488,7 @@ This repository is written to be public. Anything tracked in git is public.
   and assistant databases, and any `jellyfin-backup-*.tar.gz`.
 - Secret-shaped text: provider keys (`sk-…`), Telegram bot tokens
   (`<digits>:<35 chars>`), WireGuard private keys, PEM private-key blocks,
-  and `@ByteArray` blobs.
+  and `@ByteArray` blobs. <!-- secret-scan:ok -->
 
 If one is committed: rotate it first, then remove it from history. Deleting
 the file in a new commit does not remove it from history.
@@ -518,7 +518,10 @@ matched values**.
   `.log`, is named `id_ed25519*`, `known_hosts`, or `qbt_webui_password`.
 - **Content:** it runs `git grep` for `sk-` tokens of 20+ characters, Telegram
   token shape, a WireGuard private key assignment, a PEM private-key header, and
-  `@ByteArray`. Any hit fails G12.
+  `@ByteArray`. Any hit fails G12. <!-- secret-scan:ok -->
+  The scan's own definition and the prose documenting it carry a `secret-scan:ok`
+  marker. The exemption is per line and applies only to the byte-array pattern, so a
+  secret on a marked line in any other pattern still fails.
 
 G8 separately requires at least three `*.env.example` files, each with at least
 three `KEY=` lines, so the templates stay useful.

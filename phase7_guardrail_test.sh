@@ -265,13 +265,40 @@ else
     fi
 
     leaks=""
+    # The one literal that matches its own definition (and the OPERATIONS.md
+    # prose that documents it): defined once, marked, and exempted per line.
+    BYTEARRAY_PAT='@ByteArray'  # secret-scan:ok
     for pat in \
         '(^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}' \
         '(^|[^0-9])[0-9]{8,10}:[A-Za-z0-9_-]{35}' \
         'WIREGUARD_PRIVATE_KEY=[A-Za-z0-9+/]{40,}={0,2}' \
         'BEGIN [A-Z ]*PRIVATE KEY' \
-        '@ByteArray'; do
+        "$BYTEARRAY_PAT"; do
         hit=$(git "${GIT_SAFE[@]}" grep -IlE -e "$pat" -- . 2>/dev/null || true)
+        [ -z "$hit" ] && continue
+        # Only the byte-array pattern can be exempted, and only one line at a
+        # time, because it is the single rule that matches its own definition
+        # and the OPERATIONS.md text documenting it. Every other pattern has no
+        # exemption: a line carrying "secret-scan:ok" next to an sk- token or a
+        # PEM header still fails. The exemption is per line, never per file.
+        allow=0
+        [ "$pat" = "$BYTEARRAY_PAT" ] && allow=1
+        hit=$(printf '%s\n' "$hit" | PAT="$pat" ALLOW="$allow" python3 -c '
+import os, re, sys
+pat = os.environ["PAT"]
+allow = os.environ["ALLOW"] == "1"
+for f in sys.stdin.read().split():
+    try:
+        lines = open(f, encoding="utf-8", errors="replace").read().splitlines()
+    except Exception:
+        print(f); continue
+    for l in lines:
+        if not re.search(pat, l):
+            continue
+        if allow and "secret-scan:ok" in l:
+            continue
+        print(f); break
+')
         [ -n "$hit" ] && leaks="$leaks [$pat: $(echo "$hit" | tr '\n' ' ')]"
     done
     if [ -z "$leaks" ]; then

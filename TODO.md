@@ -183,7 +183,10 @@ Details: manual **Step 10** (10a–10i).
       Prowlarr currently feeds Radarr/Sonarr from only two public indexers:
       The Pirate Bay and YTS. A brand-new 2026 Spanish title
       (*LA BOLA NEGRA*, TMDb 1422041) returned **0 releases** from that pair,
-      so the request can never progress no matter how the profile is set.
+      at the first interactive search. That is a snapshot, not a verdict: the same
+       title appeared on YTS the next day and was grabbed automatically at
+       2026-12-03T18:37Z (see fix 92 below). Coverage is still only The Pirate Bay
+       and YTS, so a new title may still need another indexer.
       Add additional indexers in Prowlarr and confirm Radarr's interactive
       search (`/api/v3/release?movieId=<id>`) starts returning non-rejected
       candidates. Keep the VPN kill-switch and LAN isolation unchanged:
@@ -211,6 +214,9 @@ Details: manual **Step 10** (10a–10i).
       guardrail assertion that the timer is enabled, `Persistent=true`, and scheduled
       for `04:00`. Send the notice only when a file is actually downloaded — not when
       a release is merely queued.
+      Evidence it is needed: the exact case already happened. *LA BOLA NEGRA* had 0
+      releases on 2026-12-02 and was on YTS about 19 h later, on 2026-12-03, where
+      Radarr found it with no human action.
 - [ ] **Store all media files in camelCase with no spaces (naming policy).**
       Owner request 2026-12-02: library files and folders should use camelCase
       with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
@@ -533,7 +539,7 @@ stream — but it is no longer the blocker.
         `LA BOLA NEGRA` still returns 0 releases — that is indexer coverage, tracked by the
         "Add more torrent trackers" item.
 - [x] **fix 92 — the request trace misread a foreign-title download, and an `expired` request never recovered when Radarr got the file later (2026-12-02).**
-      Found by the *A Poet* run (fix 91). Implemented and verified offline 2026-12-02; no live run yet.
+      Found by the *A Poet* run (fix 91). Implemented and verified offline 2026-12-02; live-verified 2026-12-03 (see the live notes after the gates line).
       - **A. `library_status.sh`** (diagnostic tracer; no installed copy under `/usr/local/sbin/`, so no install step).
         It matched the qBittorrent torrent by display title, so `A Poet` never matched the release `Un Poeta`
         and a downloading film reported `no torrent matching`. It now matches in priority order: the queue row's
@@ -553,6 +559,23 @@ stream — but it is no longer the blocker.
         `hasFile=False` stays expired, `radarr_id NULL` never queried).
       - Gates: suite 92 tests green; `bash -n` clean on every `.sh`; `phase5_guardrail_test.sh` and
         `phase7_guardrail_test.sh` `VERIFY_FAILS=0`; all `tests/test_*.py` suites green.
+      - **Live verification 2026-12-03** (`phase6_step1_install.sh` + `phase6_apply.sh`, `VERIFY_FAILS=0`).
+        The first sweep logged `reconciled expired request 1 (a poet) — Radarr hasFile` and
+        `reconciled expired request 2 (La bola negra) — Radarr hasFile` at 2026-12-03T20:18:23. Both rows
+        went to `state='ready'`, `announced_ready=1`, with real `media_path`. No `Telegram sendMessage failed`
+        warning was logged, so both "Lista para ver" notices were delivered.
+      - **LA BOLA NEGRA downloaded by itself** (UTC, 2026-12-03): `grabbed 18:37:22Z`
+        (`La bola negra (2026) 1080p WEBRip 5.1 x264 -YTS`, indexer YTS via Prowlarr);
+        `downloadFolderImported 18:55:00Z` → `/data/media/movies/LA BOLA NEGRA (2026)/LA BOLA NEGRA (2026) WEBRip-1080p.mp4`
+        (2.94 GiB); Bazarr sidecar `...es.hi.srt` (Castilian HI; no LatAm non-HI subtitle was available);
+        normalizer `ok(already normalized)` at 19:05:15Z; Jellyfin trickplay at 19:19. Radarr's own automatic
+        search found it, not us: interactive search had returned 0 about 19 h earlier.
+      - **`import_at` follow-up.** `reconcile_expired_movies()` read `import_at` from `movieFile.dateCreated`,
+        which this Radarr does not populate, so both reconciled rows got the reconcile instant. The chain is now:
+        existing `import_at` → `movieFile.dateCreated` → `movieFile.dateAdded` → now. This matters because
+        `import_at` drives the ready gate's 15-minute grace window (`READY_GRACE_SECONDS`). `tests/test_media_assistant.py`
+        gained 4 tests (`dateAdded` used verbatim; `dateCreated` preferred when both exist; neither field reconciles
+        with a current timestamp; existing `import_at` preserved).
 
 ## Phase 6 — IMPLEMENTED & LIVE (2026-11-30)
 

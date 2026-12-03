@@ -1416,10 +1416,11 @@ def reconcile_expired_movies():
         if not media_path:
             media_path = m.get("path")
         # Keep a previously recorded import time; otherwise use the movie
-        # file's own creation date, else the current time.
+        # file's own date — Radarr reports 'dateCreated', but some builds only
+        # populate 'dateAdded' — else the current time.
         import_at = req.get("import_at")
         if not import_at and isinstance(mf, dict):
-            import_at = mf.get("dateCreated")
+            import_at = mf.get("dateCreated") or mf.get("dateAdded")
         if not import_at:
             import_at = now_iso()
         db_update(rid,

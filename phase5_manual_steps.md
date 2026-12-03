@@ -2137,6 +2137,8 @@ again, not a naming artefact. A live queue row is reported `NOT YET`, never
 `ready` and announces itself on the next assistant sweep — do not edit
 `requests.db` by hand to force it.
 
+**After pulling fix 91/92: reinstall Phase 7.** The Phase 7 guardrail changed (G12 marker rule, see `PROJECT_MEMORY.md`), so the canonical copy must be refreshed before `phase7_apply.sh` or `phase7_diag.sh` use it: `sudo bash phase7_step1_install.sh`. A reconciled row needs no `requests.db` edit: it announces itself once. If that announcement was not delivered, the log shows `Telegram sendMessage failed` in `journalctl -u media-assistant`.
+
 **Verification.** `diag` section **S11** fails if either unit is not active and
 prints the newest library file's stream counts (`audio=1 subs=0` is the target).
 The count of `fail(` lines is **not** a health signal: each failure is paired

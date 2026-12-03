@@ -1075,7 +1075,7 @@ class ExpiredReconcileTests(Base):
     """
 
     def radarr_movie_file(self, radarr_id, has_file, folder=None, relative_path=None,
-                          date_created=None, title=None, year=None):
+                          date_created=None, date_added=None, title=None, year=None):
         folder = folder or "/data/media/movies/A Poet (2021)"
         rel = relative_path or "A Poet (2021).mkv"
         movie = {"id": radarr_id, "hasFile": has_file,
@@ -1087,6 +1087,8 @@ class ExpiredReconcileTests(Base):
             mf["path"] = folder.rstrip("/") + "/" + rel
             if date_created:
                 mf["dateCreated"] = date_created
+            if date_added:
+                mf["dateAdded"] = date_added
             movie["movieFile"] = mf
         self.server.routes[("GET", "/api/v3/movie/%d" % radarr_id)] = reply(200, movie)
         self.server.routes[("GET", "/api/v3/queue")] = reply(200, {"records": []})
@@ -1136,6 +1138,61 @@ class ExpiredReconcileTests(Base):
         self.assertEqual(ma.db_get(rid)["state"], "expired")
         self.assertEqual(self.tg, [])
         self.assertEqual(self.hits("GET", "/api/v3/movie/99"), [])
+
+    # -- import_at fallback chain (fix 92B follow-up) ----------------------- #
+    # Radarr does not always populate movieFile.dateCreated; when it does not,
+    # the real import instant lives in movieFile.dateAdded. Using "now" instead
+    # would fake the ready gate's 15-minute grace window away.
+
+    def test_reconcile_uses_date_added_when_date_created_is_absent(self):
+        added = "2026-12-02T21:42:00Z"
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=7, announced_ready=0)
+        self.radarr_movie_file(7, True, date_added=added)
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["import_at"], added,
+                         "dateAdded must be used verbatim, not the reconcile time")
+
+    def test_reconcile_prefers_date_created_over_date_added(self):
+        created = "2026-12-02T21:42:00Z"
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=8, announced_ready=0)
+        self.radarr_movie_file(8, True, date_created=created,
+                               date_added="2026-12-03T18:55:00Z")
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["import_at"], created)
+
+    def test_reconcile_without_any_movie_file_date_still_reconciles(self):
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=9, announced_ready=0)
+        self.radarr_movie_file(9, True)
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertIsNotNone(r["import_at"])
+        age = ma.age_seconds(r["import_at"])
+        self.assertGreaterEqual(age, 0)
+        self.assertLess(age, 300, "fallback must be the current time")
+
+    def test_reconcile_keeps_an_existing_import_at(self):
+        kept = "2026-11-01T10:00:00Z"
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=10, announced_ready=0, import_at=kept)
+        self.radarr_movie_file(10, True, date_created="2026-12-02T21:42:00Z",
+                               date_added="2026-12-03T18:55:00Z")
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["import_at"], kept,
+                         "a previously recorded import time must win")
 
 
 # --------------------------------------------------------------------------- #
