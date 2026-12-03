@@ -111,7 +111,11 @@ shape in two ways that both bit this system on 2026-11-18:
   The film is the largest non-cover-art video stream, mapped by absolute index.
 
 If a film's runtime cannot be probed, it is **skipped** (`skip(no duration)`)
-rather than remuxed blind.
+rather than remuxed blind. **fix 89 (2026-12-01):** the probe has a fallback
+chain — the film stream's own duration, then the **packet count** divided by
+the frame rate (some HEVC MKVs report `duration=N/A`), and only then the
+container duration. The container duration is the *last* resort because it can
+be inflated by a longer dub (fix 61); the ±5 s verify gate is unchanged.
 
 ## Rule 3 — change protocol for this repo
 

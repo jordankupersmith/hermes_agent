@@ -17,7 +17,20 @@
 #   sudo bash radarr_admin.sh --custom-formats --apply
 #   sudo bash radarr_admin.sh --quality-profile   # show the plan, write nothing
 #   sudo bash radarr_admin.sh --quality-profile --apply
+#   sudo bash radarr_admin.sh --language original            # show the plan, write nothing
+#   sudo bash radarr_admin.sh --language original --apply    # write, backup, read back
 #   sudo bash radarr_admin.sh --restore <backup.json> --apply
+#
+# Why --language (fix 91): a quality profile's language spec compares the
+# RELEASE TITLE's language against the pinned value, NOT the film's
+# originalLanguage. A profile pinned to "English" therefore rejects every
+# Spanish release, so a Spanish film ("A Poet", 2025) had all 12 of its
+# releases rejected with "English is wanted, but found Spanish" and was
+# permanently undownloadable. "Original" (-2) judges each release against the
+# movie's OWN originalLanguage, which is the household policy: media-normalize
+# keeps the original-language audio and Bazarr supplies the Spanish subtitles.
+# "Any" (-1) is NOT acceptable - it stops the language check entirely and
+# lets a dub win.
 #
 # The quality profile keeps `Bluray-1080p Remux` ALLOWED on purpose. The three
 # films already in the library are remuxes; removing the quality would make
@@ -42,6 +55,7 @@ BACKUP_DIR="${BACKUP_DIR:-/var/backups/phase5}"
 MODE=status
 APPLY=0
 PROFILE=""
+LANGWANT="${LANGWANT:-original}"
 QUALITIES="${QUALITIES:-WEBDL-1080p,Bluray-1080p,Remux-1080p}"
 CUTOFF="${CUTOFF:-Bluray-1080p}"
 RESTORE=""
@@ -52,6 +66,8 @@ usage: sudo bash radarr_admin.sh [--status]
        sudo bash radarr_admin.sh --custom-formats [--apply] [--profile <id|name>]
        sudo bash radarr_admin.sh --quality-profile [--apply] [--profile <id|name>]
                                   [--qualities a,b,c] [--cutoff <name>]
+       sudo bash radarr_admin.sh --language <any|original|LANGUAGE_NAME> [--apply]
+                                  [--profile <id|name>]
        sudo bash radarr_admin.sh --restore <backup.json> --apply
 
   --apply     write. Without it every command only prints the plan.
@@ -59,6 +75,15 @@ usage: sudo bash radarr_admin.sh [--status]
               if they disagree (so the scores land where the films actually are).
   --qualities default: WEBDL-1080p,Bluray-1080p,Remux-1080p
   --cutoff    default: Bluray-1080p
+  --language  the language spec to put on the quality profile(s):
+                original  (-2) judge each release against the movie's own
+                          originalLanguage - the household policy (keep the
+                          original-language audio, Bazarr adds the Spanish subs)
+                any      (-1) stop the language check entirely - NOT wanted,
+                          it lets a dub win
+                <name>   any other language Radarr offers, e.g. English
+              default: original. It targets ALL quality profiles unless
+              --profile <id|name> narrows it down to one.
 USAGE
 }
 
@@ -73,6 +98,7 @@ while [ $# -gt 0 ]; do
         --qualities)       QUALITIES="${2:-}"; shift ;;
         --cutoff)          CUTOFF="${2:-}"; shift ;;
         --restore)         RESTORE="${2:-}"; MODE=restore; shift ;;
+        --language)        LANGWANT="${2:?--language needs a value}"; MODE=language; shift ;;
         -h|--help)         usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
     esac
@@ -86,6 +112,7 @@ fi
 
 MODE="$MODE" APPLY="$APPLY" PROFILE="$PROFILE" QUALITIES="$QUALITIES" \
 CUTOFF="$CUTOFF" RESTORE="$RESTORE" BACKUP_DIR="$BACKUP_DIR" \
+LANGWANT="$LANGWANT" \
 BASE="$BASE" KEY="$KEY" python3 - <<'PY'
 import json
 import os
@@ -103,6 +130,7 @@ QUALITIES = [q.strip() for q in os.environ.get("QUALITIES", "").split(",") if q.
 CUTOFF = os.environ.get("CUTOFF", "").strip()
 RESTORE = os.environ.get("RESTORE", "")
 BACKUP_DIR = os.environ.get("BACKUP_DIR", "/var/backups/phase5")
+LANGWANT = os.environ.get("LANGWANT", "original")
 
 # Fix 87. `-10000` is below the default minFormatScore of 0, so a release that
 # matches is rejected outright; +50/+25 only break ties. Every condition is a
@@ -363,6 +391,93 @@ else:
 if MODE == "status":
     sys.exit(0)
 
+# ------------------------------------------------------------------- language
+# fix 91: a quality profile's language spec decides WHICH releases Radarr
+# accepts. The spec compares the RELEASE TITLE's language against the pinned
+# value, not the film's originalLanguage - so a profile pinned to "English"
+# rejects every Spanish release and a Spanish film becomes permanently
+# undownloadable ("English is wanted, but found Spanish"). "Original" (-2)
+# judges each release against the movie's own originalLanguage, which is the
+# household policy: media-normalize keeps the original-language audio and
+# Bazarr supplies the Spanish subtitles. "Any" (-1) is NOT acceptable: it
+# stops the language check entirely and lets a dub win.
+#
+# This runs BEFORE pick(): pick() refuses when the library is split across
+# profiles, and a split library is exactly when the language still has to be
+# fixed.
+if MODE == "language":
+    want = LANGWANT.strip()
+    if want.lower() == "any":
+        tid, tname = -1, "Any"
+    elif want.lower() in ("original", "orig"):
+        tid, tname = -2, "Original"
+    else:
+        langs = get("/api/v3/language")
+        if not isinstance(langs, list):
+            langs = []
+        hit = None
+        for l in langs:
+            if str(l.get("name", "")).lower() == want.lower():
+                hit = l
+                break
+        if hit is None:
+            die("no language named %r - Radarr offers: %s"
+                % (want, ", ".join(sorted(str(l.get("name", "")) for l in langs))), 2)
+        tid, tname = int(hit.get("id")), str(hit.get("name"))
+
+    targets = ps
+    if WANT_PROFILE:
+        byid = [p for p in ps if str(p.get("id")) == WANT_PROFILE]
+        byname = [p for p in ps if str(p.get("name", "")) == WANT_PROFILE]
+        matches = byid or byname
+        if not matches:
+            die("no quality profile matching %r - available: %s"
+                % (WANT_PROFILE, ", ".join("%s(id=%s)" % (p.get("name"), p.get("id"))
+                                            for p in ps)), 2)
+        if len(matches) > 1:
+            die("quality profile %r is ambiguous: %s"
+                % (WANT_PROFILE, ", ".join("id=%s" % p.get("id") for p in matches)), 2)
+        targets = matches
+
+    plan = []
+    for p in targets:
+        cur = p.get("language") or {}
+        changed = str(cur.get("id")) != str(tid)
+        plan.append((p, changed))
+        print("  id=%-2s %-24r language %s/%s -> %s/%s"
+              % (p.get("id"), p.get("name"), cur.get("id"), cur.get("name"), tid, tname))
+    nch = sum(1 for _, c in plan if c)
+    print("  summary: %d of %d profile(s) change to %s (%s)"
+          % (nch, len(plan), tname, tid))
+
+    if not APPLY:
+        print("  nothing written — re-run with --apply" if nch
+              else "  already in the planned state")
+        sys.exit(0)
+    if not nch:
+        print("  already in the planned state")
+
+    for p, changed in plan:
+        if not changed:
+            continue
+        path = backup(p)
+        print("  backup: %s" % path)
+        body = json.loads(json.dumps(p))
+        body["language"] = {"id": tid, "name": tname}
+        put("/api/v3/qualityprofile/%s" % p.get("id"), body)
+
+    # fix 84: a 202 is not proof. Read every target profile back.
+    after = {str(p.get("id")): p for p in profiles()}
+    bad = []
+    for p, _ in plan:
+        got = (after.get(str(p.get("id"))) or {}).get("language") or {}
+        if str(got.get("id")) != str(tid):
+            bad.append("%s(id=%s, %s)" % (p.get("name"), p.get("id"), got.get("name")))
+    if bad:
+        die("read-back does not match the plan: %s" % ", ".join(bad), 3)
+    print("  verify: OK — %d profile(s) on %s" % (len(plan), tname))
+    sys.exit(0)
+
 prof = pick(ps, used)
 print("== profile %r (id=%s) ==" % (prof.get("name"), prof.get("id")))
 
@@ -534,7 +649,8 @@ fi
 # ---------------------------------------------------------------- normalizer
 # The point of the CFs is that the normalizer has less to fix. Show the last
 # few decisions after an apply so a title that still needed a rewrite is seen.
-if [ "${APPLY:-0}" -eq 1 ] && [ -r /var/log/media-normalize.log ]; then
+if [ "${APPLY:-0}" -eq 1 ] && [ "${MODE:-status}" != "language" ] \
+   && [ -r /var/log/media-normalize.log ]; then
     echo "== normalizer, recent decisions =="
     grep -E "^(done|remux|skip|fail)" /var/log/media-normalize.log 2>/dev/null \
         | tail -5 | sed 's/^/  /'

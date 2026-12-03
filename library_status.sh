@@ -246,20 +246,83 @@ fi
 echo "== qBittorrent =="
 qb_login
 qb /api/v2/torrents/info > "$TMP/torrents.json" 2>/dev/null || echo '[]' > "$TMP/torrents.json"
-TERM_IN="$TERM_IN" python3 - "$TMP/torrents.json" <<'PY'
+TERM_IN="$TERM_IN" python3 - "$TMP/torrents.json" "$TMP/queue.json" "$TMP/mids.txt" <<'PY'
+# fix 92 — match the torrent by IDENTITY, not by the display title.
+# The old matcher only asked "does the torrent name contain the search term",
+# so a film whose release name is in another language (A Poet -> "Un Poeta")
+# was reported as "no torrent matching" even though qBittorrent was downloading
+# it. Radarr's queue row carries the two reliable keys: `downloadId` (the
+# qBittorrent infohash) and `title` (the indexer's release name).
 import json, os, re, sys
 
 def norm(s): return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+def load(p, default):
+    try: return json.load(open(p))
+    except Exception: return default
+
 term = norm(os.environ["TERM_IN"])
+ts = load(sys.argv[1], [])
+q = load(sys.argv[2], {})
+rows = (q.get("records") or []) if isinstance(q, dict) else (q or [])
+rows = [x for x in rows if isinstance(x, dict)]
 try:
-    ts = json.load(open(sys.argv[1]))
+    mids = [l.strip() for l in open(sys.argv[3]) if l.strip()]
 except Exception:
-    ts = []
-hits = [t for t in ts if term and term in norm(t.get("name"))]
+    mids = []
+
+by_movie = {}
+for x in rows:
+    if str(x.get("movieId")) in mids:
+        by_movie.setdefault(str(x.get("movieId")), []).append(x)
+
+def hash_match(t, x):
+    """(1) the queue row's downloadId IS the qBittorrent infohash."""
+    th = str(t.get("hash") or "").strip().lower()
+    dh = str(x.get("downloadId") or "").strip().lower()
+    if not th or not dh:
+        return False
+    if th == dh:
+        return True
+    # qBt v2 hashes are 40 hex chars, v1 20 — accept either being a prefix
+    return th.startswith(dh) or dh.startswith(th)
+
+def rel_match(a, b):
+    """(2) the queue row's release title vs the torrent name."""
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    return len(short) >= 6 and short in long_
+
+def reason_for(t):
+    for mid in sorted(by_movie):
+        for x in by_movie[mid]:
+            if hash_match(t, x):
+                return "queue downloadId %s…" % str(x.get("downloadId") or "")[:12]
+    for mid in sorted(by_movie):
+        for x in by_movie[mid]:
+            if rel_match(x.get("title"), t.get("name")):
+                return "queue release name"
+    if term and term in norm(t.get("name")):
+        return "search term"
+    return None
+
+hits = []
+for t in ts:
+    why = reason_for(t)
+    if why:
+        hits.append((t, why))
+
 if not hits:
     print("  no torrent matching %r (%d torrents)" % (os.environ["TERM_IN"], len(ts)))
-for t in hits:
+    for mid in sorted(by_movie):
+        print("    (queue has a row for movieId %s — matched by name failed too; check the client)" % mid)
+for t, why in hits:
     print("  %s" % t.get("name"))
+    print("    matched by   : %s" % why)
     print("    state=%s  %.1f%%  %.2f GiB  cat=%s  eta=%s"
           % (t.get("state"), 100 * (t.get("progress") or 0),
              (t.get("size") or 0) / 2**30, t.get("category") or "-",
@@ -840,8 +903,48 @@ if len(hits) > 1:
 m = hits[0]
 title = "%s (%s)" % (m.get("title"), m.get("year"))
 has_file = bool(m.get("hasFile"))
-qq = [x for x in queue if x.get("movieId") == m.get("id")]
-qt = [t for t in tors if term and term in norm(t.get("name"))]
+qq = [x for x in queue if isinstance(x, dict) and x.get("movieId") == m.get("id")]
+
+# fix 92 — the SAME identity matching as the qBittorrent section: a torrent is
+# this movie's when the queue row's downloadId is its infohash, or when the
+# queue row's release title matches the torrent name. The old title-only test
+# is kept as the last resort.
+def hash_match(t, x):
+    th = str(t.get("hash") or "").strip().lower()
+    dh = str(x.get("downloadId") or "").strip().lower()
+    if not th or not dh:
+        return False
+    if th == dh:
+        return True
+    return th.startswith(dh) or dh.startswith(th)
+
+
+def rel_match(a, b):
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    return len(short) >= 6 and short in long_
+
+
+qt = []
+for t in tors:
+    why = None
+    for x in qq:
+        if hash_match(t, x):
+            why = "queue downloadId"
+            break
+    if why is None:
+        for x in qq:
+            if rel_match(x.get("title"), t.get("name")):
+                why = "queue release name"
+                break
+    if why is None and term and term in norm(t.get("name")):
+        why = "search term"
+    if why:
+        qt.append((t, why))
 
 if has_file and files and items:
     f = files[0]
@@ -866,8 +969,15 @@ elif qq:
     x = qq[0]
     left = x.get("sizeleft") or 0; size = x.get("size") or 1
     pct = max(0.0, min(100.0, 100.0 * (1 - left / size))) if size else 0
-    stuck = (x.get("status") == "downloadClientUnavailable"
-             or bool(x.get("errorMessage")) or not qt)
+    # fix 92 — the queue row is the authority on "is it working?". `not qt` used
+    # to mean STUCK on its own, which fired while the torrent was downloading
+    # under a release name the title matcher could not see (A Poet / Un Poeta).
+    errored = bool(x.get("errorMessage")) or x.get("status") == "downloadClientUnavailable"
+    states = [str(x.get(f) or "").strip().lower()
+              for f in ("status", "trackedDownloadState")]
+    alive = (not errored) and any(
+        s in ("downloading", "queued", "paused") for s in states)
+    stuck = errored or (not qt and not alive)
     if stuck:
         if action:
             print("  ACTION TAKEN — %s ran after this snapshot, so the queue" % action)
@@ -876,9 +986,11 @@ elif qq:
             print("  Radarr re-checks its queue within a minute: re-run the plain")
             print("  command and look for 'NOT YET … downloading'.")
         else:
+            tq = ("no matching qBittorrent torrent" if not qt
+                  else "a qBittorrent torrent exists but the queue row errors")
             print("  STUCK — Radarr queued %s but it never reached a working" % title)
-            print("  download client (%s, %.1f%%, no matching qBittorrent torrent)."
-                  % (x.get("status"), pct))
+            print("  download client (%s, %.1f%%, %s)."
+                  % (x.get("status"), pct, tq))
             if x.get("errorMessage"):
                 print("  Radarr says: %s" % x.get("errorMessage"))
             if clients_ok:
@@ -896,8 +1008,12 @@ elif qq:
         print("  NOT YET — Radarr is still working on %s: %s / %s, %.1f%%, eta %s"
               % (title, x.get("status"), x.get("trackedDownloadState") or "-",
                  pct, x.get("timeleft") or "-"))
+        if not qt:
+            print("  (no matching qBittorrent torrent by name or by queue "
+                  "downloadId — Radarr still reports it as %s)"
+                  % (x.get("status") or "-"))
 elif qt:
-    t = qt[0]
+    t = qt[0][0]
     print("  NOT YET — a torrent exists (%s, %.1f%%) but Radarr has no queue"
           % (t.get("state"), 100 * (t.get("progress") or 0)))
     print("  entry for it. Radarr removes a tracked download when its client is")
@@ -919,4 +1035,10 @@ else:
         print("  NO — Radarr has metadata for %s but no file and no active" % title)
         print("  download. Look at Radarr Activity/History for a failed grab,")
         print("  then trigger a search from the Radarr UI or via Jellyseerr.")
+        # fix 92 — an empty queue is still a stuck grab: nothing was ever
+        # handed to a download client. This is the "genuinely empty" case and
+        # it must not be softened into "just search again".
+        print("  STUCK — the queue is genuinely empty for this movie: no queue")
+        print("  entry, no qBittorrent torrent, so nothing ever reached a")
+        print("  working download client.")
 PY

@@ -187,6 +187,18 @@ The film stream is now chosen explicitly (`PLAN_VIDX`, cover-art codecs
 excluded) and its own runtime is compared source-to-output. **The output is
 ~32 GB, not ~12 GB** — video is copied, only extra audio/subs are dropped.
 
+## Why fix 89 matters
+
+A stream can also have **no runtime at all**: some HEVC MKVs report
+`duration=N/A` / `nb_frames=N/A` (e.g. *Natural Born Killers (1994)*) while the
+container says 7315.875 s. The fix-61 probe had nothing to read, so the
+normalizer logged `skip(no duration)` on **every** 10-minute sweep and never
+rewrote the title. The runtime is now measured from the **packet count**
+(`nb_read_packets` ÷ frame rate, taken from the film by absolute index so a
+cover-art still cannot be counted instead); the container duration is only the
+last resort, because it can be inflated by a longer dub. The ±5 s verify gate
+is unchanged, and an unmeasurable runtime still skips the file (fail closed).
+
 ## Open decisions / backlog (P1 in `TODO.md`)
 
 - **es-LA vs es-ES:** RESOLVED 2026-11-19 — the profile accepts HI as rows 3–4,

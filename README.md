@@ -20,9 +20,12 @@ requests, TV playback), and the Phase 6 Telegram media assistant
 (`/opt/media-assistant`) with request-state notifications, live since 2026-11-30.
 The stack is operationally live and all §10g done criteria are satisfied.
 
-**Not yet started (Phases 7–8):** Phase 7 — end-to-end integration testing and
-operational runbook; Phase 8 — documentation, backup, and private GitHub
-deployment. These are planned and specified but not implemented.
+**Phase 7 is done (2026-11-30):** end-to-end offline test suite, read-only
+diagnostics (`phase7_diag.sh`), public-repo secret guardrail, `*.env.example`
+templates, and the day-2 runbook in `OPERATIONS.md`.
+
+**Not yet started (Phase 8):** documentation, backup, and private GitHub
+deployment. Planned and specified but not implemented.
 
 The point of the project is that someone else can follow the same phases on their
 own hardware and end up with the same result — including knowing **why** each
@@ -39,7 +42,7 @@ awkward decision was made.
 | 4 | Hermes agent (pinned commit + manifest) | done |
 | 5 | Media stack: Jellyfin, Jellyseerr, Radarr, Prowlarr, qBittorrent behind gluetun | **done** |
 | 6 | Python Telegram front-door & media extraction pipeline (`/opt/media-assistant`) | **done** |
-| 7 | End-to-end integration testing & operational runbook | not started |
+| 7 | End-to-end integration testing & operational runbook | **done** |
 | 8 | Documentation, backup & private GitHub deployment | in progress |
 
 Phase 5 is complete — Jellyfin `12.4` for the Tizen client, Bazarr `1.5.6` for
@@ -64,6 +67,12 @@ one audio track / Spanish-only subtitles before it is served. See
 | `phase6_diag.sh` | Phase 6 read-only diagnostics (`VERIFY_FAILS=0` or it tells you why). |
 | `phase6_guardrail_test.sh` | The regression suite for the phase-6 scripts. |
 | `phase6_step1_install.sh` | Installs the canonical root-owned phase-6 copies under `/usr/local/sbin/phase6/`. |
+| `phase7_apply.sh` | Phase 7 idempotent apply: end-to-end verification (V1–V10). Fail-closed. |
+| `phase7_diag.sh` | Phase 7 read-only diagnostics S1–S11 (host/VM matrix, LAN surface, VPN, AI chain, Rule 0 pairing, storage, Telegram, journals, split-host audit, live-secret leak check). |
+| `phase7_guardrail_test.sh` | Offline regression suite for phase 7 (G0–G12, including the `.env.example` and public-repo secret checks). |
+| `phase7_step1_install.sh` | Installs the canonical root-owned phase-7 copies under `/usr/local/sbin/phase7/`. |
+| `OPERATIONS.md` | Day-2 operator runbook: post-reboot check, playback triage, helper cheat sheet, failure playbooks, change protocol, split-host migration, policy reconstruction, secret hygiene. |
+| `vpn.env.example`, `media-assistant.env.example`, `litellm-hermes.env.example` | Sanitized env templates (placeholders only). Copy, fill on the host, never commit the real file. |
 | `skills/go-model-router/` | The `go-model-router` skill (model routing spec). Lives in the global OpenCode config (`~/.config/opencode/skills/go-model-router/`), not in this repo; referenced by AGENTS.md Rule 4. |
 | `qbt_admin.sh`, `jellyfin_admin.sh`, `bazarr_policy.sh`, `bazarr_status.sh`, `library_status.sh`, `check_normalize.sh`, `diagnose_*.sh` | Day-2 helpers. Each has a header explaining what it will and will not touch. |
 | `tests/` | **Offline** mock suites for the helpers — no VM, no network, no credentials. |

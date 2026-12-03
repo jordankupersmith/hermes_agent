@@ -1979,6 +1979,11 @@ image, no new port.
 > `done: … (audio:1 subs:0 video:1 dur:9391s->9391s)` and the file should be
 > ~32 GiB. If a title's runtime cannot be probed at all, the sweep logs
 > `skip(no duration)` and leaves it alone rather than remuxing blind.
+> **fix 89 (2026-12-01):** a title whose film stream reports **no** duration
+> (some HEVC MKVs: `duration=N/A`, `nb_frames=N/A` — e.g. *Natural Born
+> Killers (1994)*) is no longer skipped forever: the runtime is measured from
+> the **packet count** (`nb_read_packets` ÷ frame rate) and the container
+> duration is only the last resort. The ±5 s verify gate is unchanged.
 >
 > **Reading the log after the fix:** S11 counts every `fail(` line still in
 > `/var/log/media-normalize.log`, so the two pre-fix failures (`22:39:39Z`,
@@ -2101,11 +2106,36 @@ Each write gets its **own** file (`-1`, `-2` on collision): two applies in the
 same second must not share a name, or the second snapshot replaces the state
 before the first (fix 87c).
 
+**Language profile — fix 91 (a film in another language never downloads without it).**
+Every stock profile ships with `language = English`, and Radarr rejects any
+release whose title language differs, so a Spanish film gets `English is wanted,
+but found Spanish` on all 12 releases and is never grabbed. Set the profiles to
+`Original` so each release is judged against the film's own original language:
+
+```bash
+sudo bash radarr_admin.sh --language original            # inspect the plan
+sudo bash radarr_admin.sh --language original --apply    # write (backup + read-back)
+sudo bash /usr/local/sbin/phase7/phase7_diag.sh          # S6 now enforces Original (-2)
+```
+
+A fixed-language profile silently blocks every film in another language. The
+`--apply` read-back should end with `verify: OK — 6 profile(s) on Original`; a
+second `--apply` writes nothing. Do **not** use `any` for this: it turns language
+checking off and lets a dub win.
+
 A full revert is **two** steps, because the backup only knows the profile:
 `sudo bash radarr_admin.sh --restore <file> --apply` restores the quality
 list/cutoff, then delete the six custom formats in *Settings → Custom Formats*
 (deleting a format removes its score from every profile). Restoring the backup
 alone leaves the scores attached.
+
+**Troubleshooting after fix 92.** `library_status.sh` now matches the qBittorrent
+torrent by the queue row's `downloadId` and release name, not by the display
+title. So `no torrent matching` on a foreign-language title is a real finding
+again, not a naming artefact. A live queue row is reported `NOT YET`, never
+`STUCK`. An `expired` request whose Radarr movie later gains a file flips to
+`ready` and announces itself on the next assistant sweep — do not edit
+`requests.db` by hand to force it.
 
 **Verification.** `diag` section **S11** fails if either unit is not active and
 prints the newest library file's stream counts (`audio=1 subs=0` is the target).

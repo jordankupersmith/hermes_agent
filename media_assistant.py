@@ -321,6 +321,21 @@ def db_active():
         return [dict(r) for r in rows]
 
 
+def db_expired_movies():
+    """Expired movie requests that can still be reconciled from Radarr.
+
+    Expiry is a *notification* terminal state, not a fact: a film can be
+    recovered out of band (manual search, re-grab) and never be announced.
+    Only rows with a radarr_id can be checked, and only movies.
+    """
+    with db_with() as c:
+        rows = c.execute(
+            "SELECT * FROM media_requests WHERE state='expired' "
+            "AND media_type='movie' AND radarr_id IS NOT NULL ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def db_all_for_chat(chat_id):
     with db_with() as c:
         rows = c.execute(
@@ -1356,6 +1371,73 @@ def mark_ready(req, media_type, now, optimizing=False):
               last_notified_state="ready")
 
 
+def reconcile_expired_movies():
+    """Re-check expired movie requests against Radarr's own truth.
+
+    Expiry is a *notification* terminal state, not a fact: a film can be
+    recovered out of band (manual search, re-grab) and never be announced
+    because state_machine_loop only iterates db_active(). This pass restores
+    the "Lista para ver" notice for films that Radarr now reports as having a
+    file.
+
+    Safety: only rows with a radarr_id are checkable, and only movies. A row
+    whose Radarr movie has no file, or whose Radarr lookup fails, is left
+    untouched. After a successful reconcile the row becomes 'ready' and drops
+    out of db_expired_movies(), so this pass is idempotent and can never
+    re-announce. A Radarr hiccup here can never break the state machine loop.
+    """
+    try:
+        rows = db_expired_movies()
+    except Exception as e:  # noqa: BLE001
+        log("warn", "expired reconcile query failed: %r", e)
+        return
+    for req in rows:
+        rid = req["id"]
+        try:
+            st, m = arr_get(CFG["RADARR_URL"], CFG["RADARR_API_KEY"],
+                            "/api/v3/movie/%s" % req["radarr_id"])
+        except Exception as e:  # noqa: BLE001
+            log("warn", "expired reconcile radarr lookup failed for %s: %r", rid, e)
+            continue
+        if st != 200 or not isinstance(m, dict):
+            continue
+        if not m.get("hasFile"):
+            continue
+        mf = m.get("movieFile")
+        if isinstance(mf, dict):
+            # Prefer the absolute movieFile path; fall back to joining the
+            # folder path with the relative path (some Radarr versions omit
+            # the absolute 'path' field).
+            media_path = mf.get("path")
+            if not media_path and m.get("path") and mf.get("relativePath"):
+                media_path = m["path"].rstrip("/") + "/" + mf["relativePath"]
+        else:
+            media_path = m.get("path")
+        if not media_path:
+            media_path = m.get("path")
+        # Keep a previously recorded import time; otherwise use the movie
+        # file's own creation date, else the current time.
+        import_at = req.get("import_at")
+        if not import_at and isinstance(mf, dict):
+            import_at = mf.get("dateCreated")
+        if not import_at:
+            import_at = now_iso()
+        db_update(rid,
+                  title=m.get("title") or req.get("title") or req.get("query"),
+                  year=m.get("year") if m.get("year") is not None else req.get("year"),
+                  media_path=media_path,
+                  import_at=import_at,
+                  state="ready")
+        log("info", "reconciled expired request %s (%s) — Radarr hasFile",
+            rid, req.get("title") or req.get("query"))
+        # Re-read so announced_ready reflects the database, not the stale dict,
+        # then let mark_ready announce (or, if already announced, just keep the
+        # terminal state) — it will never send twice.
+        fresh = db_get(rid)
+        if fresh:
+            mark_ready(fresh, "movie", now_iso())
+
+
 def state_machine_loop():
     log("info", "state machine loop started")
     while not _STOP.is_set():
@@ -1371,6 +1453,14 @@ def state_machine_loop():
                     process_request(req, torrents, norm_lines)
                 except Exception as e:  # noqa: BLE001
                     log("warn", "process_request %s failed: %r", req.get("id"), e)
+            # Expired rows never appear in db_active(); reconcile any that were
+            # recovered out of band (manual search / re-grab) so they still get
+            # their "Lista para ver" notice. Guarded so a Radarr hiccup can
+            # never kill the state-machine loop.
+            try:
+                reconcile_expired_movies()
+            except Exception as e:  # noqa: BLE001
+                log("warn", "expired reconcile failed: %r", e)
         except Exception as e:  # noqa: BLE001
             log("warn", "state machine sweep error: %r", e)
         if _STOP.wait(POLL_INTERVAL):

@@ -1645,11 +1645,28 @@ else
     fail "verify does not compare the primary video stream (a dub/cover-art duration can reject a good remux)"
     CHK_OK=0
 fi
-if grep -Fq -- '-show_entries format=duration' "$APPLY"; then
-    fail "container duration (-show_entries format=duration) is still the yardstick — fix 61 regression"
+# fix 89 (2026-12-01) re-pin: the container duration is no longer forbidden
+# outright. It is the LAST-RESORT fallback for an MKV whose film stream has
+# no duration AND whose packets cannot be counted (Natural Born Killers).
+# What must stay true is the ORDER: the stream's own runtime first, then the
+# packet count, and the container duration LAST — it is the container's
+# longest stream, so a longer dub inflates it (fix 61). The order is checked
+# INSIDE probe_vdur (the function that decides), not by line number.
+VDUR_FN="$(sed -n '/^probe_vdur() {/,/^}/p' "$APPLY")"
+if [ -z "$VDUR_FN" ]; then
+    fail "probe_vdur is gone — the film runtime is not measured at all"
     CHK_OK=0
 else
-    pass "container duration is no longer used as the runtime yardstick"
+    P_STREAMLN="$(printf '%s\n' "$VDUR_FN" | grep -F -n 'if [ -n "$vdur" ]; then' | head -n1 | cut -d: -f1)"
+    P_PKTLN="$(printf '%s\n' "$VDUR_FN" | grep -F -n 'probe_pkt_dur' | head -n1 | cut -d: -f1)"
+    P_FMTLN="$(printf '%s\n' "$VDUR_FN" | grep -F -n 'probe_fmt_dur' | head -n1 | cut -d: -f1)"
+    if [ -n "$P_STREAMLN" ] && [ -n "$P_PKTLN" ] && [ -n "$P_FMTLN" ] \
+       && [ "$P_STREAMLN" -lt "$P_PKTLN" ] && [ "$P_PKTLN" -lt "$P_FMTLN" ]; then
+        pass "the runtime chain is ordered: stream duration -> packet count -> container duration"
+    else
+        fail "the runtime chain is not ordered (the container duration must be the LAST resort)"
+        CHK_OK=0
+    fi
 fi
 if grep -Fq 'COVER=("mjpeg","png","bmp","gif","webp","ppm")' "$APPLY" \
    && grep -Fq 'attached_pic' "$APPLY" \
@@ -2592,6 +2609,89 @@ else
     note "docs absent next to the guardrail — fix 88 doc checks skipped"
 fi
 [ "$CHK_OK" -eq 1 ] && pass "G38 complete: fix 88 present"
+
+# ======================================================================
+section "G39 — 2026-12-01 fix 89 (the normalizer measures an MKV with no per-stream duration)"
+# Natural Born Killers (1994) — HEVC 1920x1038, avg_frame_rate=24/1,
+# duration=N/A, nb_frames=N/A, format=duration=7315.875 s — was skipped by the
+# normalizer FOREVER: the probe knew only the stream duration and the MKV
+# DURATION tag, so every 10-minute sweep logged `skip(no duration)` and the
+# film was never rewritten. The chain is now: stream duration -> PACKET COUNT
+# / frame rate -> container duration (last resort, fail closed), and the
+# verify gate is untouched (+-5 s between the source's and the output's film
+# runtime).
+CHK_OK=1
+
+if grep -Fq -- '-count_packets' "$APPLY" \
+   && grep -Fq 'nb_read_packets' "$APPLY" \
+   && grep -Fq 'avg_frame_rate' "$APPLY" \
+   && grep -Fq -- '-select_streams v:0' "$APPLY"; then
+    pass "the packet-count fallback asks ffprobe for nb_read_packets and avg_frame_rate"
+else
+    fail "fix 89: no packet-count fallback — an MKV with no per-stream duration is skipped forever"
+    CHK_OK=0
+fi
+if grep -Fq 'if n<=0 or d<=0: return None' "$APPLY" \
+   && grep -Fq 'return p*d/n' "$APPLY"; then
+    pass "the packet count is divided by the frame rate, and a zero rate is refused"
+else
+    fail "fix 89: the packet count is not turned into a runtime (or a 0/0 rate is not guarded)"
+    CHK_OK=0
+fi
+# the packet count must measure the FILM: a cover-art still is often stored
+# first (fix 61), so the film's own absolute index has to be honoured
+if grep -Fq -- '-select_streams v -count_packets' "$APPLY" \
+   && grep -Fq 'print("VIDX=%s"' "$APPLY"; then
+    pass "the film is addressed by absolute index, so a cover-art still cannot be counted instead"
+else
+    fail "fix 89: the packet count could measure a cover-art still instead of the film"
+    CHK_OK=0
+fi
+if grep -Fq 'log "skip(no duration): cannot probe the film stream: $f"' "$APPLY"; then
+    pass "an unmeasurable runtime still skips the file (fail closed, no blind retry loop)"
+else
+    fail "fix 89: the fail-closed skip was dropped — a blind 30 GiB retry loop is back"
+    CHK_OK=0
+fi
+if grep -Fq '[ "$d2" -ge $((d1 - 5)) ]' "$APPLY" \
+   && grep -Fq '[ "$d2" -le $((d1 + 5)) ]' "$APPLY" \
+   && grep -Fq 'd1=$(probe_vdur "$f")' "$APPLY" \
+   && grep -Fq 'd2=$(probe_vdur "$tmp")' "$APPLY"; then
+    pass "the +-5 s verify gate is unchanged and both sides use the same probe"
+else
+    fail "fix 89: the verify gate was weakened (the output must still be within 5 s of the source)"
+    CHK_OK=0
+fi
+if [ -f "$SCRIPT_DIR/tests/test_norm_vdur.py" ] \
+   && python3 "$SCRIPT_DIR/tests/test_norm_vdur.py" >/dev/null 2>&1; then
+    pass "offline suite pins the fix-89 fallback chain (mock ffprobe: count, then format, then empty)"
+else
+    fail "fix 89: tests/test_norm_vdur.py missing, gutted, or failing"
+    CHK_OK=0
+fi
+if [ -f "$MANUAL" ] && [ -f "$MEMORY" ] && [ -f "$AGENTS" ]; then
+    if grep -Fq 'FIX 89' "$MEMORY" \
+       && grep -Fq 'fix 89' "$MANUAL" \
+       && grep -Fq 'fix 89' "$AGENTS"; then
+        pass "PROJECT_MEMORY, the runbook and AGENTS all record fix 89"
+    else
+        fail "fix 89 is undocumented (the next agent would re-introduce the skip)"
+        CHK_OK=0
+    fi
+else
+    note "docs absent next to the guardrail — fix 89 doc checks skipped"
+fi
+if [ -f "$SCRIPT_DIR/TODO.md" ]; then
+    if grep -Fq 'fix 89' "$SCRIPT_DIR/TODO.md"; then
+        pass "TODO.md records fix 89"
+    else
+        fail "fix 89 is not in TODO.md"
+        CHK_OK=0
+    fi
+else
+    note "TODO.md absent next to the guardrail — fix 89 TODO check skipped"
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G39 complete: fix 89 present"
 
 # ======================================================================
 echo

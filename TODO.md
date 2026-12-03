@@ -179,6 +179,59 @@ Details: manual **Step 10** (10a–10i).
       port 37686 (2026-11-26), qBt `Connected` (not `Firewalled`), DHT 300 nodes,
       listening port 37686, UPnP/NAT-PMP off, category path on disk. Established-peer
       proof remains passive (next real download). Closed.
+- [ ] **Add more torrent trackers (indexer coverage).**
+      Prowlarr currently feeds Radarr/Sonarr from only two public indexers:
+      The Pirate Bay and YTS. A brand-new 2026 Spanish title
+      (*LA BOLA NEGRA*, TMDb 1422041) returned **0 releases** from that pair,
+      so the request can never progress no matter how the profile is set.
+      Add additional indexers in Prowlarr and confirm Radarr's interactive
+      search (`/api/v3/release?movieId=<id>`) starts returning non-rejected
+      candidates. Keep the VPN kill-switch and LAN isolation unchanged:
+      indexers are reached from Prowlarr inside `media-vm`, never by exposing
+      a new port.
+- [ ] **Daily 04:00 UTC re-search for missing movies, with a Telegram notice when one lands.**
+      Today a movie that returns 0 releases (e.g. *LA BOLA NEGRA* 2026) is only
+      retried by hand: the assistant expires it after 48 h and stops looking, so a
+      title that appears on an indexer a week later is never picked up. Add a
+      `systemd` timer pair (repo convention is `.timer` + `.service` installed by
+      `phase5_apply.sh`, not `cron` — same shape as `media-normalize.timer`, with
+      `Persistent=true` so a missed 04:00 runs after boot, and `flock` so runs
+      cannot overlap) that at **04:00 UTC** asks Radarr to search everything still
+      missing a file: `/api/v3/movie` filtered to `hasFile=false` and
+      `monitored=true`, then prefer Radarr's single `MissingMoviesSearch` command
+      over N per-movie `MoviesSearch` calls.
+      The notification half already exists: fix 92B reconciles an `expired` request
+      to `ready` — and sends "Lista para ver" — as soon as Radarr reports `hasFile`.
+      So the timer only has to kick the search; the assistant turns the landing into
+      the Telegram message. Decide how to handle movies added straight into Radarr
+      (no `media_requests` row, so no chat to notify): skip them or report to the
+      operator chat — do not silently invent a recipient.
+      Constraints: one miss per title per day (never hammer indexers), log every
+      attempt with the count searched/found, expose no new port, and add a diag or
+      guardrail assertion that the timer is enabled, `Persistent=true`, and scheduled
+      for `04:00`. Send the notice only when a file is actually downloaded — not when
+      a release is merely queued.
+- [ ] **Store all media files in camelCase with no spaces (naming policy).**
+      Owner request 2026-12-02: library files and folders should use camelCase
+      with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
+      form (e.g. `Broken Flowers (2005)/Broken Flowers (2005) Bluray-1080p.mp4`).
+      This is a policy change, not a rename: every component that constructs or
+      parses a library path has to agree, or titles silently stop resolving.
+      Surfaces that must change together:
+      - Radarr `MovieFolderFormat` / `MovieFileFormat` (and the Sonarr equivalents);
+      - the `media-normalize` unit pair, which writes the final path itself and
+        would otherwise undo the convention on the next rewrite;
+      - Bazarr's external Latin-American-Spanish sidecar naming (it follows the
+        video filename);
+      - every script that matches the current shape — `library_status.sh`,
+        `phase5_diag.sh` S11 newest-file checks, and the normalizer's own verify
+        and `skip(...)` reason strings;
+      - Jellyfin's library paths, which need a full rescan after a move.
+      Decide the exact scheme before touching files (e.g. how year, quality and
+      release group are encoded without spaces — `brokenFlowers2005` vs
+      `brokenFlowers.2005.1080p`), because it is not reversible once titles are
+      renamed and re-imported. Add a `camelCase` assertion to the diag/guardrail
+      in the same change so the old shape cannot creep back.
 
 ## P2 — FlareSolverr (deferred by choice, apply-tracked)
 
@@ -265,6 +318,28 @@ stream — but it is no longer the blocker.
       carries a `02:40:54` German dub plus an mjpeg cover-art still next to the
       `02:36:31` film. The same code mapped `0:v:0`, which would have written
       the cover art as the "movie" and still passed the `1 video` check.
+- [x] **fix 89 — normalizer packet-count/format duration fallback for MKVs with
+      no per-stream duration.** *Natural Born Killers (1994)* logged
+      `skip(no duration)` on **every** sweep: its HEVC stream reports
+      `duration=N/A` / `nb_frames=N/A` (the container says 7315.875 s), and the
+      fix-61 probe only knew the stream duration and the MKV `DURATION` tag.
+      `probe_vdur` now falls back to **packet counting**
+      (`nb_read_packets ÷ frame rate`, taken from the film by absolute index so
+      a cover-art still cannot be counted instead) and only then to the
+      container duration; the ±5 s verify gate is untouched. Offline suite
+      `tests/test_norm_vdur.py`, guardrail **G39** + the **G24** re-pin.
+- [x] **fix 89 verified live (2026-12-02)** — *Natural Born Killers (1994) Bluray-1080p Proper.mkv*
+      (video stream `duration=N/A`, container `duration=7315.875`) was finally remuxed by the packet-count fallback:
+      `remux: … (orig_lang=eng audio=eac3 copy=1 audio_tracks:2->1 subs:21->1 es; dropped=20 uncarryable=0)` and
+      `done: … (audio:1 subs:1 video:1 dur:7315s->7315s)`. `phase5_diag.sh` S11 now PASSes on the newest file.
+- [x] **fix 90 — S11 double-zero counter bug (2026-12-02).** `phase7_diag.sh` printed `[: 0\n0: integer expected`
+      on the live run: `X="$(grep -c … || echo 0)"` — grep already prints `0` and exits 1, so the fallback appended a second `0`.
+      Fixed with `| head -n1 || true`. The same defect class at 9 `curl -w '%{http_code}' … || echo 000` sites was a
+      **latent false PASS** (`"000000" != "000"` reported an unreachable service as reachable); fixed too, with
+      `C="${C:-000}"` on the mediabot reachability probe. Guardrail **G13** (`S11 counters are double-zero-safe`) prevents
+      reintroduction; mutation-tested (both `[FAIL]` branches observed, restore verified byte-identical by sha256).
+      **Still open:** the working-tree fix needs `sudo bash phase7_step1_install.sh` before the installed
+      `/usr/local/sbin/phase7/phase7_diag.sh` carries it; until then the cosmetic S11 error may still print.
 - [x] **Reclaim the hardlinked original (~41 GiB) — DONE 2026-11-19.**
       Removed the film's torrent **with data** (`c517e636…`): `/data` went from
       72 G used / 13 G free to **32 G used / 53 G free (38%)**, and the library
@@ -411,6 +486,73 @@ stream — but it is no longer the blocker.
       update on import instead of the scheduled scan.
 - [ ] Extra indexers for coverage (1337x is a dead domain — `1337x.to` NXDOMAIN;
       don't chase mirrors).
+
+## Phase 7 — DONE (2026-11-30)
+
+- [x] **P7-1 — offline E2E suite** (`tests/test_phase7_e2e.py`, run by `phase7_guardrail_test.sh` G3).
+- [x] **P7-2 — read-only diagnostics** (`phase7_diag.sh` S1–S11; S10 split-host audit, S11 live-secret leak check).
+- [x] **P7-3 — operator artifacts**: `vpn.env.example`, `media-assistant.env.example`,
+      `litellm-hermes.env.example` (placeholders only), `OPERATIONS.md` (day-2 runbook, §1–§8).
+- [x] **Guardrail** `phase7_guardrail_test.sh` G0–G12 (G8 template key counts, G9 runbook sections, G12 public-repo secret scan).
+- [x] **P7-5 — reconciled media-assistant key count** (19 auto-harvested +
+      2 operator-supplied Telegram + 2 optional best-effort = 21 active keys);
+      `phase7_diag.sh` S8, `media-assistant.env.example`, `OPERATIONS.md` §3.8/§8
+      and `PROJECT_MEMORY.md` updated (see OPERATIONS.md §3.8).
+- [x] **Live Phase 7 run GREEN — DONE 2026-12-02 (clawbox, 07:19Z).** `sudo bash /usr/local/sbin/phase7/phase7_apply.sh` → `VERIFY_FAILS=0` (V1–V10 PASS, 16/16 offline suites green); `sudo bash /usr/local/sbin/phase7/phase7_diag.sh` → `VERIFY_FAILS=0` (S1–S11 PASS).
+- [x] **Investigate why the two movies requested through Telegram have not downloaded — DONE 2026-12-02 (clawbox).**
+      Requests in `/var/lib/media-assistant/requests.db`, both `movie`, both stuck in `requested` with `release_name` NULL:
+      - id 1 — `a poet` → **A Poet (2025)**, `radarr_id=5`, TMDb 1465563 (last update = the 6 h `timeout_6h_sent` notice, not progress).
+      - id 2 — `La bola negra` → **LA BOLA NEGRA (2026)**, `radarr_id=6`, TMDb 1422041 (same 6 h notice).
+      Radarr had metadata but no file, nothing queued, and empty history for both; qBittorrent held no matching torrent. The download client is healthy (`testall` `isValid=True`, `http://gluetun:8080` → 200 from the radarr container). Control: *Broken Flowers (2005)*, requested as a new request, downloaded normally, so the media-assistant → Radarr → qBittorrent → import chain works.
+      - **A Poet — failing stage: Radarr release rejection.** Interactive search returns 12 releases, all rejected with `English is wanted, but found Spanish`. Every quality profile (ids 1–6, including `HD-1080p`) has `language` pinned to English (id 1), so every non-English film is undownloadable through this stack. Movie metadata is correct (`originalLanguage` Spanish id 3), so the fault is the profile, not the add payload or the indexers. See fix 91.
+      - **LA BOLA NEGRA — failing stage: no releases.** Interactive search returns 0 releases from The Pirate Bay and YTS. No profile change can fix that; see *Add more torrent trackers*.
+      Do not open LAN ports or loosen the VPN kill-switch to force a download.
+- [x] **fix 91 — set Radarr quality-profile language to `Original` (-2) so non-English films can download.** Implemented and verified offline 2026-12-02.
+      All six profiles were pinned to English, which rejected 12/12 releases
+      for *A Poet* with `English is wanted, but found Spanish`. Root cause: Radarr
+      compares the release title language with the profile `language`; `Original`
+      (-2) makes it judge each release against the movie's own `originalLanguage`.
+      - Implemented: `radarr_admin.sh --language <any|original|name>` (plan by
+        default; `--apply` = 0600 backup per profile to
+        `/var/backups/phase5/radarr-qualityprofile-<id>-<stamp>.json`, PUT, then a
+        read-back of every target profile, mismatch exits 3; a second `--apply`
+        writes nothing). Targets all profiles unless `--profile <id|name>`; placed
+        before `pick()` so a split library can still be fixed.
+      - Guardrail: `phase7_diag.sh` S6 language-policy audit (fails on any profile
+        not `Original`, and on `Any`, which lets a dub win); `phase7_guardrail_test.sh`
+        G14, mutation-tested. New offline suite `tests/test_radarr_lang.py` (17th).
+      - Live-verified 2026-12-02 (clawbox): `radarr_admin.sh --language original --apply`
+        wrote six 0600 backups (`/var/backups/phase5/radarr-qualityprofile-{1..6}-20261202T211138Z.json`)
+        and read back `verify: OK — 6 profile(s) on Original`; a second `--apply` printed
+        `already in the planned state`. After the Phase 7 re-install, `phase7_diag.sh` S6
+        PASSes on all six profiles. Re-search of Radarr movie ids 5 and 6 returned HTTP 201.
+        ***A Poet (2025)* then ran end to end**: grabbed 21:17Z (`Un poeta (2025) 1080p BRRip 5.1 x264 -YTS`,
+        indexer YTS via Prowlarr), imported 21:42Z (2.28 GiB), normalizer `ok(already normalized)`
+        at 21:52Z (1 audio, 0 subs, hardlink to `/data/torrents` intact), and Jellyfin indexed it
+        automatically (trickplay 22:01). The 12/12 `English is wanted, but found Spanish` rejections are gone.
+        `LA BOLA NEGRA` still returns 0 releases — that is indexer coverage, tracked by the
+        "Add more torrent trackers" item.
+- [x] **fix 92 — the request trace misread a foreign-title download, and an `expired` request never recovered when Radarr got the file later (2026-12-02).**
+      Found by the *A Poet* run (fix 91). Implemented and verified offline 2026-12-02; no live run yet.
+      - **A. `library_status.sh`** (diagnostic tracer; no installed copy under `/usr/local/sbin/`, so no install step).
+        It matched the qBittorrent torrent by display title, so `A Poet` never matched the release `Un Poeta`
+        and a downloading film reported `no torrent matching`. It now matches in priority order: the queue row's
+        `downloadId` (qBittorrent infohash, prefix and case tolerant), then the queue row's release name, then the
+        old title substring. `matched by :` prints which one hit. Verdict: `errored = errorMessage or
+        downloadClientUnavailable`, `alive = downloading|queued|paused`, `stuck = errored or (no torrent and not alive)`,
+        so a live queue row is never `STUCK`; a live row with no torrent prints `NOT YET` plus a hint.
+        `tests/test_library_status.py`: 7 new scenarios, 25 new assertions, all existing scenarios unchanged;
+        9 deliberate mutations, all detected.
+      - **B. `media_assistant.py`** (state machine). `db_active()` only polled `state NOT IN ('ready','expired')`, so a
+        film recovered by a manual re-search never re-entered the lifecycle. `reconcile_expired_movies()` runs once
+        per sweep after the active pass, in its own `try/except`: for each `expired` movie row with a `radarr_id` it
+        reads `GET /api/v3/movie/<id>`; when `hasFile` is true it fills `title`, `year`, `media_path`, `import_at` and
+        sets `state="ready"`, and the existing `mark_ready()` announces it exactly once (`announced_ready` guard
+        unchanged). Rows without a file, without `radarr_id`, or of a non-movie type are never touched; a Radarr error
+        only logs a warning. `tests/test_media_assistant.py`: 4 new scenarios (announce once, second pass silent,
+        `hasFile=False` stays expired, `radarr_id NULL` never queried).
+      - Gates: suite 92 tests green; `bash -n` clean on every `.sh`; `phase5_guardrail_test.sh` and
+        `phase7_guardrail_test.sh` `VERIFY_FAILS=0`; all `tests/test_*.py` suites green.
 
 ## Phase 6 — IMPLEMENTED & LIVE (2026-11-30)
 

@@ -132,6 +132,25 @@ Apply gates the daemon's auto-start on both Telegram keys being present, and it
 keeps `media-normalize-sync.timer` running so the assistant can see normalizer
 progress. The offline suite is `python3 tests/test_media_assistant.py` (88 tests).
 
+## Phase 7 — verification and operations
+
+Phase 7 adds no new service. It verifies the stack end to end and documents
+how to run it day to day. Full runbook: `OPERATIONS.md`.
+
+```bash
+bash phase7_guardrail_test.sh                    # offline gate: want VERIFY_FAILS=0 (G0–G12)
+sudo bash phase7_step1_install.sh                # canonical copies under /usr/local/sbin/phase7/
+sudo bash /usr/local/sbin/phase7/phase7_apply.sh # want VERIFY_FAILS=0
+sudo bash /usr/local/sbin/phase7/phase7_diag.sh  # want VERIFY_FAILS=0 (S1–S11)
+```
+
+Env templates for the host files are `vpn.env.example`,
+`media-assistant.env.example` and `litellm-hermes.env.example`. Copy each to
+its real path on the host, fill the placeholders there, and never commit the
+filled copy. `phase7_guardrail_test.sh` G8 and G12 check this.
+
+After a reboot, read `OPERATIONS.md` §1 and run `sudo bash phase7_diag.sh`.
+
 ## Topology
 
 Two machines are assumed:

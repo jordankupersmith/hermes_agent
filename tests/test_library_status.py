@@ -107,6 +107,27 @@ CLIENT = {"id": 1, "name": "qBittorrent", "implementation": "QBittorrent",
                      {"name": "password", "value": "********"},
                      {"name": "movieCategory", "value": "radarr"}]}
 
+# fix 92 — the live bug of 2026-12-02: "A Poet" was downloaded as "Un Poeta",
+# so the title matcher found nothing and the verdict cried STUCK while the
+# torrent was 100% done. The fake hash below is a made-up 40-char hex string
+# (nothing real is printed or stored anywhere).
+POET = {"id": 5, "title": "A Poet", "year": 2025, "monitored": True,
+        "status": "released", "hasFile": False, "sizeOnDisk": 0,
+        "path": "/data/media/movies/A Poet (2025)",
+        "quality": {"quality": {"name": "Bluray-1080p"}},
+        "movieFile": None}
+POET_HASH = "0123456789abcdef0123456789abcdef01234567"
+POET_QUEUE = {"records": [{
+    "id": 91, "movieId": 5, "status": "downloading",
+    "trackedDownloadState": "downloading", "downloadId": POET_HASH,
+    "title": "Un poeta (2025) 1080p BRRip 5.1 x264 -YTS",
+    "size": 8_000_000_000, "sizeleft": 8_000_000_000,
+    "timeleft": "06:14:13:56", "errorMessage": None}]}
+POET_TORRENT = [{"name": "Un Poeta (2025) [1080p] [BluRay] [5.1] [YTS.GG - YTS.BZ]",
+                 "hash": POET_HASH, "state": "downloading", "progress": 0.0,
+                 "size": 8_000_000_000, "category": "radarr",
+                 "save_path": "/data/torrents", "eta": 8640000}]
+
 # ------------------------------------------------------------------- tests --
 print("== radarr block ==")
 d = tempfile.mkdtemp()
@@ -274,6 +295,129 @@ r = run(block("downloadClientUnavailable"), [qq, "3"])
 check("selects the parked row", r.stdout.strip() == "55", repr(r.stdout))
 r = run(block("downloadClientUnavailable"), [qq, "9"])
 check("selects the other movie's row", r.stdout.strip() == "57", repr(r.stdout))
+
+print("\n== fix 92: the torrent is found by identity, not by title ==")
+d = tempfile.mkdtemp()
+mids = os.path.join(d, "mids.txt")
+open(mids, "w").write("5\n")
+r = run(block("match the torrent by IDENTITY"),
+        [write_json(d, "t.json", POET_TORRENT),
+         write_json(d, "q.json", POET_QUEUE),
+         mids],
+        {"TERM_IN": "A Poet"})
+check("finds the torrent under its release name",
+      "Un Poeta (2025) [1080p] [BluRay] [5.1] [YTS.GG - YTS.BZ]" in r.stdout,
+      r.stdout + r.stderr[-300:])
+check("says how it matched", "matched by" in r.stdout, r.stdout)
+check("matched by the queue downloadId", "queue downloadId" in r.stdout, r.stdout)
+check("does not claim there is no torrent",
+      "no torrent matching" not in r.stdout, r.stdout)
+check("keeps the torrent evidence", "state=downloading" in r.stdout, r.stdout)
+check("keeps the save path", "save_path=" in r.stdout, r.stdout)
+
+print("\n== fix 92: a short/upper-case downloadId still matches the full hash ==")
+d = tempfile.mkdtemp()
+mids = os.path.join(d, "mids.txt")
+open(mids, "w").write("5\n")
+shortq = json.loads(json.dumps(POET_QUEUE))
+shortq["records"][0]["downloadId"] = POET_HASH[:20].upper()
+r = run(block("match the torrent by IDENTITY"),
+        [write_json(d, "t.json", POET_TORRENT),
+         write_json(d, "q.json", shortq),
+         mids],
+        {"TERM_IN": "A Poet"})
+check("matches the prefix of the infohash",
+      "matched by" in r.stdout, r.stdout + r.stderr[-300:])
+check("finds the torrent", "Un Poeta (2025) [1080p]" in r.stdout, r.stdout)
+
+print("\n== fix 92: the release name also matches when the hash does not ==")
+d = tempfile.mkdtemp()
+mids = os.path.join(d, "mids.txt")
+open(mids, "w").write("5\n")
+# the queue row's downloadId is a DIFFERENT hash (the client may have re-hashed
+# or the row may predate the add), but the indexer release name is the torrent
+# name with a longer group suffix — the containment direction.
+relq = json.loads(json.dumps(POET_QUEUE))
+relq["records"][0]["downloadId"] = "fedcba9876543210fedcba9876543210fedcba98"
+relq["records"][0]["title"] = "Un Poeta (2025) [1080p] [BluRay] [5.1] [YTS.GG]"
+r = run(block("match the torrent by IDENTITY"),
+        [write_json(d, "t.json", POET_TORRENT),
+         write_json(d, "q.json", relq),
+         mids],
+        {"TERM_IN": "A Poet"})
+check("finds the torrent by the queue release name",
+      "Un Poeta (2025) [1080p] [BluRay] [5.1] [YTS.GG - YTS.BZ]" in r.stdout,
+      r.stdout + r.stderr[-300:])
+check("says it matched by the release name",
+      "queue release name" in r.stdout, r.stdout)
+check("does not claim there is no torrent",
+      "no torrent matching" not in r.stdout, r.stdout)
+
+print("\n== fix 92: verdict on the live 'A Poet' case is NOT YET ==")
+d = tempfile.mkdtemp()
+r = run(block("has_file = bool"),
+        [write_json(d, "m.json", [POET]),
+         write_json(d, "q.json", POET_QUEUE),
+         write_json(d, "t.json", POET_TORRENT),
+         write_json(d, "v.json", {"files": [], "items": []})],
+        {"TERM_IN": "A Poet"})
+check("says NOT YET", "NOT YET" in r.stdout, r.stdout + r.stderr[-200:])
+check("never says STUCK", "STUCK" not in r.stdout, r.stdout)
+check("still names the queue status", "downloading" in r.stdout, r.stdout)
+
+print("\n== fix 92: a downloading row is trusted even with no torrent match ==")
+d = tempfile.mkdtemp()
+r = run(block("has_file = bool"),
+        [write_json(d, "m.json", [POET]),
+         write_json(d, "q.json", POET_QUEUE),
+         write_json(d, "t.json", []),
+         write_json(d, "v.json", {"files": [], "items": []})],
+        {"TERM_IN": "A Poet"})
+check("says NOT YET", "NOT YET" in r.stdout, r.stdout + r.stderr[-200:])
+check("never says STUCK", "STUCK" not in r.stdout, r.stdout)
+check("explains the missing torrent",
+      "no matching qBittorrent torrent by name or by queue downloadId" in r.stdout,
+      r.stdout)
+
+print("\n== fix 92: a real client error is still STUCK ==")
+d = tempfile.mkdtemp()
+bad = json.loads(json.dumps(POET_QUEUE))
+bad["records"][0]["status"] = "downloadClientUnavailable"
+bad["records"][0]["errorMessage"] = "DownloadClientNotAvailable"
+r = run(block("has_file = bool"),
+        [write_json(d, "m.json", [POET]),
+         write_json(d, "q.json", bad),
+         write_json(d, "t.json", []),
+         write_json(d, "v.json", {"files": [], "items": []})],
+        {"TERM_IN": "A Poet"})
+check("says STUCK", "STUCK" in r.stdout, r.stdout + r.stderr[-200:])
+check("never says NOT YET", "NOT YET" not in r.stdout, r.stdout)
+check("names the client status", "downloadClientUnavailable" in r.stdout, r.stdout)
+
+print("\n== fix 92: an empty queue is still STUCK ==")
+d = tempfile.mkdtemp()
+r = run(block("has_file = bool"),
+        [write_json(d, "m.json", [POET]),
+         write_json(d, "q.json", {"records": []}),
+         write_json(d, "t.json", []),
+         write_json(d, "v.json", {"files": [], "items": []})],
+        {"TERM_IN": "A Poet"})
+check("says STUCK", "STUCK" in r.stdout, r.stdout + r.stderr[-200:])
+check("keeps the NO guidance", "NO —" in r.stdout, r.stdout)
+
+print("\n== fix 92: the qBt section says the queue has a row it could not match ==")
+d = tempfile.mkdtemp()
+mids = os.path.join(d, "mids.txt")
+open(mids, "w").write("5\n")
+r = run(block("match the torrent by IDENTITY"),
+        [write_json(d, "t.json", []),
+         write_json(d, "q.json", POET_QUEUE),
+         mids],
+        {"TERM_IN": "A Poet"})
+check("still prints the no-torrent line",
+      "no torrent matching" in r.stdout, r.stdout)
+check("points at the queue row",
+      "queue has a row for movieId 5" in r.stdout, r.stdout)
 
 print("\n%s" % ("ALL PASS" if not fails else "%d FAILURE(S)" % fails))
 sys.exit(1 if fails else 0)

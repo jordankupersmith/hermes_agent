@@ -1066,6 +1066,79 @@ class HttpErrorTests(Base):
 
 
 # --------------------------------------------------------------------------- #
+class ExpiredReconcileTests(Base):
+    """fix 92 part B: expired movie rows are reconciled from Radarr's truth.
+
+    An expired row is invisible to db_active(), so a film recovered out of band
+    (manual search / re-grab) never gets its "Lista para ver" notice. This pass
+    re-checks expired movies against Radarr and announces them exactly once.
+    """
+
+    def radarr_movie_file(self, radarr_id, has_file, folder=None, relative_path=None,
+                          date_created=None, title=None, year=None):
+        folder = folder or "/data/media/movies/A Poet (2021)"
+        rel = relative_path or "A Poet (2021).mkv"
+        movie = {"id": radarr_id, "hasFile": has_file,
+                 "title": title or "A Poet", "year": year if year is not None else 2021,
+                 "path": folder}
+        if has_file:
+            mf = {"relativePath": rel}
+            # Radarr's absolute path when present; otherwise joined below.
+            mf["path"] = folder.rstrip("/") + "/" + rel
+            if date_created:
+                mf["dateCreated"] = date_created
+            movie["movieFile"] = mf
+        self.server.routes[("GET", "/api/v3/movie/%d" % radarr_id)] = reply(200, movie)
+        self.server.routes[("GET", "/api/v3/queue")] = reply(200, {"records": []})
+
+    def test_expired_movie_with_file_is_reconciled_and_announced_once(self):
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=5, announced_ready=0)
+        self.radarr_movie_file(5, True, date_created=iso_ago(120))
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["announced_ready"], 1)
+        self.assertIsNotNone(r["media_path"])
+        self.assertIn("A Poet (2021)/A Poet (2021).mkv", r["media_path"])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn("Lista para ver", self.texts()[0])
+        self.assertEqual(self.hits("GET", "/api/movies")[-1]["path"],
+                         "/api/movies?radarrid[]=5")
+
+    def test_second_reconcile_pass_sends_nothing(self):
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=5, announced_ready=0)
+        self.radarr_movie_file(5, True, date_created=iso_ago(120))
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.reconcile_expired_movies()
+        self.assertEqual(len(self.texts()), 1)
+        ma.reconcile_expired_movies()
+        self.assertEqual(len(self.texts()), 1, "must not re-announce")
+        self.assertEqual(ma.db_get(rid)["state"], "ready")
+
+    def test_expired_movie_without_file_stays_expired(self):
+        rid = self.make(state="expired", media_type="movie", title="La bola negra",
+                        radarr_id=6, announced_ready=0)
+        self.radarr_movie_file(6, False)
+        ma.reconcile_expired_movies()
+        self.assertEqual(ma.db_get(rid)["state"], "expired")
+        self.assertEqual(ma.db_get(rid)["announced_ready"], 0)
+        self.assertEqual(self.tg, [])
+
+    def test_expired_row_without_radarr_id_is_never_queried(self):
+        rid = self.make(state="expired", media_type="movie", title="A Poet",
+                        radarr_id=None, announced_ready=0)
+        # Even if Radarr would report a file, the row must be skipped silently.
+        self.radarr_movie_file(99, True)
+        ma.reconcile_expired_movies()
+        self.assertEqual(ma.db_get(rid)["state"], "expired")
+        self.assertEqual(self.tg, [])
+        self.assertEqual(self.hits("GET", "/api/v3/movie/99"), [])
+
+
+# --------------------------------------------------------------------------- #
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)

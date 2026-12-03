@@ -1405,21 +1405,34 @@ probe() {   # probe <file> -> ffprobe JSON on stdout
         -v error -print_format json -show_streams -show_format "$1" 2>/dev/null
 }
 probe_vdur() {  # probe_vdur <file> -> integer seconds of the PRIMARY (film) video stream
-    # fix 61 — do NOT use format=duration here. A longer dub track or an
-    # mjpeg cover-art stream inflates the container duration, which made a
-    # correct remux look truncated (observed: 02:40:54 German dub vs the
-    # 02:36:31 film on 2026-11-18). The film is the largest non-cover-art
-    # video stream, measured the same way in the source and in the output.
-    docker run --rm --entrypoint "$FFPROBE" -v "$1":"$1":ro "$RE_IMG" \
-        -v error -print_format json -show_streams "$1" 2>/dev/null \
+    # fix 61 — the yardstick is the FILM own runtime, never the container one:
+    # a longer dub track or an mjpeg cover-art stream inflates the container
+    # duration, which made a correct remux look truncated (observed: a
+    # 02:40:54 German dub next to the 02:36:31 film on 2026-11-18). The film is
+    # the largest non-cover-art video stream, measured the same way in the
+    # source and in the output.
+    # fix 89 — some HEVC MKVs carry NO per-stream duration at all (Natural Born
+    # Killers, 2026-12-01: duration=N/A, nb_frames=N/A, avg_frame_rate=24/1,
+    # while the container says 7315.875 s). Such a film was skipped forever
+    # (skip(no duration) every 10 minutes). The fallback chain is:
+    #   1. the stream duration, else the MKV DURATION tag   (fix 61)
+    #   2. PACKET COUNT divided by the frame rate           (fix 89)
+    #   3. the container duration                           (fix 89, LAST)
+    # Step 2 is the accurate one: it measures the FILM stream only, so — unlike
+    # the container duration — a longer dub cannot inflate it. Step 3 can be
+    # inflated (fix 61), which is why it is a last resort: when it disagrees
+    # with the output the verify gate fails closed and the original is kept.
+    local f="$1" info="" vidx="" fvidx="" vdur=""
+    info=$(docker run --rm --entrypoint "$FFPROBE" -v "$f":"$f":ro "$RE_IMG" \
+        -v error -print_format json -show_streams "$f" 2>/dev/null \
     | python3 -c '
 import json,sys,re
 COVER=("mjpeg","png","bmp","gif","webp","ppm")
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
-st=[s for s in (d.get("streams") or [])
-    if s.get("codec_type")=="video"
-    and (s.get("codec_name") or "").lower() not in COVER
+allv=[s for s in (d.get("streams") or []) if s.get("codec_type")=="video"]
+st=[s for s in allv
+    if (s.get("codec_name") or "").lower() not in COVER
     and not ((s.get("disposition") or {}).get("attached_pic"))]
 if not st: sys.exit(0)
 st.sort(key=lambda s:(int(s.get("width") or 0)*int(s.get("height") or 0),
@@ -1434,8 +1447,126 @@ if v is None:
     m=re.match(r"^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$",
                ((s.get("tags") or {}).get("DURATION") or "").strip())
     if m: v=int(m.group(1))*3600+int(m.group(2))*60+float(m.group(3))
+# the index of the FIRST video stream (the ffprobe v:0): fix 61 showed it may
+# be a cover-art still, so the packet count is never taken from it blindly
+if allv:
+    fv=min(allv,key=lambda x:int(x.get("index") or 0))
+    print("FIRSTVIDX=%s" % (fv.get("index") if fv.get("index") is not None else ""))
+print("VIDX=%s" % (s.get("index") if s.get("index") is not None else ""))
+if v is not None: print("VDUR=%d" % int(v))
+')
+    while IFS= read -r ln; do
+        case "$ln" in
+            VIDX=*)      vidx="${ln#VIDX=}" ;;
+            FIRSTVIDX=*) fvidx="${ln#FIRSTVIDX=}" ;;
+            VDUR=*)      vdur="${ln#VDUR=}" ;;
+        esac
+    done <<<"$info"
+    if [ -n "$vdur" ]; then printf '%s\n' "$vdur"; return 0; fi
+    # no film stream was selected at all: there is no runtime to measure, and
+    # the container duration would be a proxy for nothing (fail closed)
+    [ -n "$vidx" ] || return 0
+    # fix 89 — fallback 1: the packets of the film stream divided by its frame
+    # rate. Empty when it cannot be measured (fail closed).
+    local pd
+    pd=$(probe_pkt_dur "$f" "$vidx" "$fvidx")
+    if [ -n "$pd" ]; then printf '%s\n' "$pd"; return 0; fi
+    # fix 89 — fallback 2 (LAST resort): the container duration. It can be
+    # inflated by a longer dub (fix 61), so it is only reached when the film
+    # runtime cannot be measured at all.
+    local fd
+    fd=$(probe_fmt_dur "$f")
+    if [ -n "$fd" ]; then printf '%s\n' "$fd"; return 0; fi
+    return 0
+}
+pkt_dur() {  # pkt_dur <film stream index> (ffprobe JSON on stdin) -> integer seconds
+    # fix 89 — the length of a stream is its PACKET COUNT divided by its frame
+    # rate. avg_frame_rate is "N/D" frames per second, so the runtime is
+    # nb_read_packets * D / N. D=0 (or N=0, or a missing/N-A packet count)
+    # means the rate is unknown and there is NO answer — fail closed.
+    # r_frame_rate is only consulted when avg_frame_rate is unusable, because
+    # it is the nominal rate rather than the measured one.
+    PKT_IDX="${1:-}" python3 -c '
+import json,os,re,sys
+def _num(x):
+    if x is None: return None
+    x=str(x).strip()
+    if x in ("","N/A","n/a"): return None
+    try: return float(x)
+    except Exception: return None
+def _dur(pkts,fps):
+    p=_num(pkts)
+    if p is None or p<=0: return None
+    if fps is None: return None
+    m=re.match(r"^(\d+)\s*/\s*(\d+)$",str(fps).strip())
+    if not m: return None
+    n=int(m.group(1)); d=int(m.group(2))
+    if n<=0 or d<=0: return None
+    return p*d/n
+try: j=json.load(sys.stdin)
+except Exception: sys.exit(0)
+st=j.get("streams") or []
+if not st: sys.exit(0)
+want=os.environ.get("PKT_IDX") or ""
+s=None
+if want:
+    for c in st:
+        if "index" in c:
+            if str(c.get("index"))==want: s=c; break
+        elif len(st)==1:
+            s=c; break
+elif len(st)==1:
+    s=st[0]
+if s is None: sys.exit(0)
+v=_dur(s.get("nb_read_packets"), s.get("avg_frame_rate"))
+if v is None:
+    v=_dur(s.get("nb_read_packets"), s.get("r_frame_rate"))
 if v is None: sys.exit(0)
 print(int(v))
+'
+}
+probe_pkt_dur() {  # probe_pkt_dur <file> <film index> <first video index> -> integer seconds
+    # fix 89 — PACKET COUNTING. The number of packets of the film stream,
+    # divided by its frame rate, IS its runtime — and it measures that stream
+    # only, so (unlike the container duration) a longer dub cannot inflate it.
+    local f="$1" vidx="${2:-}" fvidx="${3:-}" j="" d=""
+    [ -n "$vidx" ] || return 0
+    if [ "$fvidx" = "$vidx" ]; then
+        # the first video stream IS the film: the plain ffprobe spelling
+        j=$(docker run --rm --entrypoint "$FFPROBE" -v "$f":"$f":ro "$RE_IMG" \
+            -v error -print_format json -select_streams v:0 -count_packets \
+            -show_entries stream=nb_read_packets,avg_frame_rate "$f" 2>/dev/null)
+        d=$(printf '%s' "$j" | pkt_dur "$vidx")
+    else
+        # fix 61 — v:0 may be a cover-art still: count every video stream and
+        # take the FILM by its own absolute index
+        j=$(docker run --rm --entrypoint "$FFPROBE" -v "$f":"$f":ro "$RE_IMG" \
+            -v error -print_format json -select_streams v -count_packets \
+            -show_entries stream=index,nb_read_packets,avg_frame_rate,r_frame_rate \
+            "$f" 2>/dev/null)
+        d=$(printf '%s' "$j" | pkt_dur "$vidx")
+    fi
+    [ -n "$d" ] && printf '%s\n' "$d"
+    return 0
+}
+probe_fmt_dur() {  # probe_fmt_dur <file> -> integer seconds (LAST RESORT, fix 89)
+    # fix 89 — the CONTAINER duration. It is only reached when the film stream
+    # has no duration AND its packets cannot be counted. It is the container
+    # longest stream, so a longer dub inflates it (fix 61): a last-resort,
+    # fail-closed fallback — if it disagrees with the output, the verify gate
+    # rejects the remux and the original is kept.
+    local f="$1"
+    docker run --rm --entrypoint "$FFPROBE" -v "$f":"$f":ro "$RE_IMG" \
+        -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 \
+        "$f" 2>/dev/null \
+    | python3 -c '
+import sys
+s=(sys.stdin.read() or "").strip()
+if s in ("","N/A","n/a"): sys.exit(0)
+try: f=float(s)
+except Exception: sys.exit(0)
+if f<=0: sys.exit(0)
+print(int(f))
 '
 }
 probe_cnt() {   # probe_cnt <file> <a|s|v> -> stream count
