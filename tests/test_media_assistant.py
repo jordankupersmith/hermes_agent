@@ -15,6 +15,7 @@ import datetime
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -174,6 +175,9 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.tg = []
         self.logs = []
+        # Each test starts with no pending /remove context (D3 reminder state).
+        with ma._REMOVE_PENDING_LOCK:
+            ma._REMOVE_PENDING.clear()
         self.clock = Clock(1_000_000)
         self.server = FakeServer().start()
         self.addCleanup(self.server.stop)
@@ -1193,6 +1197,221 @@ class ExpiredReconcileTests(Base):
         self.assertEqual(r["state"], "ready")
         self.assertEqual(r["import_at"], kept,
                          "a previously recorded import time must win")
+
+
+# --------------------------------------------------------------------------- #
+class RemoveLifecycleTests(Base):
+    """B3 part 1: 'removed' is a permanent, operator-driven terminal state.
+
+    It must be excluded from db_active(), must no-op in mark_ready(), and must
+    never produce a Telegram message on any later sweep.
+    """
+
+    def _legacy_db(self):
+        """A DB created by a pre-B3 daemon (full schema minus removed_at)."""
+        path = os.path.join(self.tmp, "legacy.db")
+        legacy = "\n".join(ln for ln in ma.SCHEMA.splitlines()
+                           if "removed_at" not in ln)
+        con = sqlite3.connect(path)
+        con.executescript(legacy)
+        con.execute(
+            "INSERT INTO media_requests (chat_id, user_id, media_type, state, "
+            "title, created_at, updated_at) VALUES "
+            "(111,111,'movie','removed','Dune',"
+            "'2026-01-01T00:00:00','2026-01-01T00:00:00')")
+        con.commit()
+        con.close()
+        return path
+
+    def _removed_row(self, announced_ready=1, with_removed_at=True):
+        rid = self.make(title="Dune", radarr_id=3)
+        fields = {"state": "removed", "announced_ready": announced_ready,
+                  "last_notified_state": "removed"}
+        if with_removed_at:
+            fields["removed_at"] = iso_ago(60)
+        ma.db_update(rid, **fields)
+        return rid
+
+    def test_removed_rows_excluded_from_db_active(self):
+        removed = self._removed_row()
+        active = self.make(title="Arrival")
+        ids = [r["id"] for r in ma.db_active()]
+        self.assertNotIn(removed, ids)
+        self.assertIn(active, ids)
+        self.assertEqual(ma.db_get(removed)["state"], "removed")
+
+    def test_schema_migration_adds_removed_at_idempotently(self):
+        old_db = self._legacy_db()
+        con = sqlite3.connect(old_db)
+        before = {r[1] for r in con.execute("PRAGMA table_info(media_requests)")}
+        con.close()
+        self.assertNotIn("removed_at", before)
+
+        self._patch(ma, "DB_PATH", old_db)
+        c1 = ma.open_db()             # migration must add the column
+        cols1 = {r["name"] for r in c1.execute("PRAGMA table_info(media_requests)")}
+        c1.close()
+        self.assertIn("removed_at", cols1)
+
+        c2 = ma.open_db()             # re-open is idempotent, data preserved
+        cols2 = {r["name"] for r in c2.execute("PRAGMA table_info(media_requests)")}
+        row = c2.execute("SELECT state, removed_at FROM media_requests").fetchone()
+        c2.close()
+        self.assertEqual(cols1, cols2)
+        self.assertEqual(row["state"], "removed")
+        self.assertIsNone(row["removed_at"])
+
+    def test_mark_ready_noop_on_removed_row(self):
+        # B1's apply sets announced_ready=1; the short-circuit must NOT flip a
+        # removed row back to 'ready', and no Telegram message may be sent.
+        rid = self._removed_row(announced_ready=1)
+        self.radarr_file(radarr_id=3, has_file=True)
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.mark_ready(ma.db_get(rid), "movie", ma.now_iso())
+        self.assertEqual(self.tg, [])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "removed")
+        self.assertEqual(r["announced_ready"], 1)
+        self.assertIsNone(r["subtitle_status"])   # no status write happened
+
+    def test_mark_ready_noop_even_with_announced_ready_cleared(self):
+        # The explicit state guard (not just announced_ready) protects a removed
+        # row whose announced_ready was somehow cleared.
+        rid = self._removed_row(announced_ready=0)
+        self.radarr_file(radarr_id=3, has_file=True)
+        self.bazarr_route([{"code3": "es-mx"}])
+        ma.mark_ready(ma.db_get(rid), "movie", ma.now_iso())
+        self.assertEqual(self.tg, [])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "removed")
+        self.assertEqual(r["announced_ready"], 0)
+        self.assertIsNone(r["subtitle_status"])
+
+    def test_removed_row_never_announces_on_sweeps(self):
+        rid = self._removed_row()
+        # A Radarr file + a matching torrent + a "done:" normalizer line would
+        # normally drive a row to "Lista para ver". A removed row must stay dark.
+        self.radarr_file(radarr_id=3, has_file=True)
+        self.bazarr_route([{"code3": "es-mx"}])
+        norm = ["done: " + MOVIE_PATH]
+        torrents = [torrent(0.5, 500)]
+
+        # 1) the state-machine sweep only iterates db_active(); removed is absent
+        for req in ma.db_active():
+            ma.process_request(req, torrents, norm)
+        self.assertEqual(self.tg, [])
+        # 2) a stray/direct call is guarded too
+        ma.process_request(ma.db_get(rid), torrents, norm)
+        self.assertEqual(self.tg, [])
+        # 3) the expired reconciler only sees state='expired', never 'removed'
+        ma.reconcile_expired_movies()
+        self.assertEqual(self.tg, [])
+        self.assertEqual(ma.db_get(rid)["state"], "removed")
+
+
+# --------------------------------------------------------------------------- #
+class RemoveCommandTests(Base):
+    """B3 part 2: /remove only relays operator-shell commands (D3)."""
+
+    def setUp(self):
+        super().setUp()
+        with ma._REMOVE_PENDING_LOCK:
+            ma._REMOVE_PENDING.clear()
+
+    def send(self, text):
+        ma.handle_update({"message": {"from": {"id": 111},
+                                      "chat": {"id": 111}, "text": text}})
+
+    def test_remove_reply_contains_exact_commands_and_never_claims_deletion(self):
+        self.send("/remove Dune")
+        self.assertEqual(len(self.tg), 1)
+        method, payload = self.tg[0]
+        self.assertEqual(method, "sendMessage")
+        # Plain text: no Markdown to mangle the exact copy-paste commands.
+        self.assertNotIn("parse_mode", payload)
+        text = payload["text"]
+        self.assertIn('sudo bash media_remove.sh "Dune"', text)
+        self.assertIn('sudo bash media_remove.sh "Dune" --apply --plan <fingerprint>', text)
+        self.assertIn("<fingerprint>", text)
+        self.assertIn("No se ha eliminado nada", text)
+        for claim in ("eliminado correctamente", "eliminación completada",
+                      "borrado con éxito", "borrado completo", "se eliminó",
+                      "se borró", "ya está eliminada", "removed complete",
+                      "eliminación realizada"):
+            self.assertNotIn(claim, text)
+        # No fabricated 64-char fingerprint anywhere in the reply.
+        self.assertIsNone(re.search(r"[0-9a-f]{64}", text))
+        # /remove is read-only: it created no media_requests row.
+        self.assertEqual(ma.db_all_for_chat(111), [])
+
+    def test_remove_with_known_row_mentions_state_read_only(self):
+        rid = self.make(title="Dune", state="downloading", radarr_id=3)
+        self.send("/remove Dune")
+        text = self.tg[0][1]["text"]
+        self.assertIn("downloading", text)
+        self.assertIn("#%d" % rid, text)
+        self.assertEqual(ma.db_get(rid)["state"], "downloading")
+
+    def test_si_after_remove_does_not_delete(self):
+        rid = self.make(title="Dune", state="downloading", radarr_id=3)
+        self.send("/remove Dune")
+        tg_before = len(self.tg)
+        state_before = ma.db_get(rid)["state"]
+
+        self.send("sí")
+        self.assertEqual(len(self.tg), tg_before + 1)
+        reply = self.tg[-1][1]["text"]
+        self.assertIn("propietario", reply)          # owner must run the command
+        self.assertIn("no aplica", reply.lower())
+        self.assertIn("No se ha eliminado nada", reply)
+        for claim in ("eliminado correctamente", "borrado con éxito",
+                      "removed complete", "se eliminó"):
+            self.assertNotIn(claim, reply)
+        # No mutation of the row, no new row, and no HTTP at all (no deletion,
+        # no subprocess, no *arr, no Hermes call for the affirmative).
+        self.assertEqual(ma.db_get(rid)["state"], state_before)
+        self.assertNotEqual(ma.db_get(rid)["state"], "removed")
+        self.assertEqual(len(ma.db_all_for_chat(111)), 1)
+        self.assertEqual(self.server.calls, [])
+
+        # A second "sí" can still only produce that reminder (never a deletion).
+        self.send("sí")
+        self.assertEqual(len(self.tg), tg_before + 2)
+        self.assertEqual(self.tg[-1][1]["text"], reply)
+        self.assertEqual(self.server.calls, [])
+
+    def test_pending_remove_expires_after_ten_minutes(self):
+        self.send("/remove Dune")
+        self.assertEqual(ma.pending_remove(111), "Dune")
+        self.clock.t += ma.REMOVE_PENDING_TTL + 1
+        self.assertIsNone(ma.pending_remove(111))
+        self.route_hermes({"beam-free": chat(json.dumps(
+            {"action": "chat", "media_type": "unknown", "reply": "Entendido"}))})
+        self.send("sí")
+        # After expiry the reminder is no longer produced (falls through to
+        # chat), but still nothing is deleted.
+        self.assertNotEqual(self.tg[-1][1]["text"], ma.REMOVE_REMINDER)
+
+    def test_help_lists_remove(self):
+        self.send("/help")
+        self.assertIn("/remove", self.tg[0][1]["text"])
+
+    def test_daemon_has_no_shell_or_subprocess_capability(self):
+        # The printed "sudo bash media_remove.sh ..." strings are display-only;
+        # what matters is that the daemon has NO way to execute them. Checking
+        # the import (the only stdlib route to subprocess) plus the os-level
+        # exec/system/popen primitives is sufficient; "subprocess." alone also
+        # matches harmless prose in comments, so use precise call patterns.
+        with open(os.path.join(ROOT, "media_assistant.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("import subprocess", src)
+        self.assertNotIn("subprocess.run", src)
+        self.assertNotIn("subprocess.Popen", src)
+        self.assertNotIn("subprocess.call", src)
+        self.assertNotIn("os.system", src)
+        self.assertNotIn("os.popen", src)
+        self.assertNotIn("Popen(", src)
+        self.assertNotIn("os.exec", src)
 
 
 # --------------------------------------------------------------------------- #

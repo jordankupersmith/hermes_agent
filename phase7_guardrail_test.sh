@@ -20,6 +20,8 @@
 #   G12  public-repo secret scan: no secret-shaped file tracked, no key material in tracked text
 #   G13  phase7_diag.sh S11 counters: no "|| echo 0" double-zero idiom, "| head -n1" guard present
 #   G14  fix 91: radarr_admin.sh --language mode + phase7_diag.sh "fix 91" language-policy audit
+#   G15  item 2: media_remove.sh plan gate, fingerprint before writes, no bare rm, API-only deletes;
+#        jellyfin_admin.sh --remove-item plan-by-default
 #
 set -uo pipefail
 
@@ -383,6 +385,108 @@ else
         pass "G14 radarr_admin.sh --language + phase7_diag.sh fix 91 language-policy audit present"
     else
         fail "G14 fix 91 language policy:$g14_bad"
+    fi
+fi
+
+# G15 — item 2 media_remove.sh and jellyfin_admin.sh --remove-item: plan by
+# default; --apply only through the confirmation gate; a changed fingerprint
+# refuses before the first write; no bare rm of a library file; every deletion
+# goes through the Radarr, qBittorrent or Jellyfin API. Static and offline: it
+# reads two scripts and runs neither of them.
+G15_RM=media_remove.sh
+G15_JF=jellyfin_admin.sh
+if [ ! -f "$G15_RM" ]; then
+    fail "G15 $G15_RM missing"
+elif [ ! -f "$G15_JF" ]; then
+    fail "G15 $G15_JF missing"
+else
+    g15_bad=""
+    # code lines only: comments and blank lines are not evidence
+    g15_code=$(grep -vE '^[[:space:]]*(#|$)' "$G15_RM")
+    g15_jf=$(sed -n '/^if act == "--remove-item":/,/^if act == "--scan":/p' "$G15_JF")
+
+    # plan is the default; --apply is the only way to write
+    grep -qE '^APPLY=0$' "$G15_RM" || g15_bad="$g15_bad [APPLY-not-0-by-default]"
+    grep -qE -- '--apply\) APPLY=1 ;;' "$G15_RM" || g15_bad="$g15_bad [no---apply-sets-APPLY]"
+    grep -qE -- '--yes\) YES=1 ;;' "$G15_RM" || g15_bad="$g15_bad [no---yes-parse]"
+    grep -qF -- 'PLAN_FP="$2"; shift ;;' "$G15_RM" || g15_bad="$g15_bad [no---plan-parse]"
+
+    # confirmation gate: non-interactive needs BOTH --yes and --plan; interactive
+    # needs the literal word yes
+    grep -qF -- 'if APPLY and not sys.stdin.isatty() and not (YES and GIVEN_FP):' "$G15_RM" \
+        || g15_bad="$g15_bad [no-yes+plan-gate]"
+    grep -qF -- 'if not YES:' "$G15_RM" && grep -qF -- 'if answer != "yes":' "$G15_RM" \
+        || g15_bad="$g15_bad [no-literal-yes-prompt]"
+
+    # a changed fingerprint refuses before the first write
+    grep -qF -- 'if GIVEN_FP and GIVEN_FP != fingerprint:' "$G15_RM" \
+        || g15_bad="$g15_bad [no-fingerprint-refusal]"
+    fp_calc=$(grep -nF -- 'fingerprint = hashlib.sha256(' "$G15_RM" | head -n1 | cut -d: -f1)
+    fp_gate=$(grep -nF -- 'if GIVEN_FP and GIVEN_FP != fingerprint:' "$G15_RM" | head -n1 | cut -d: -f1)
+    confirm=$(grep -nF -- 'if not YES:' "$G15_RM" | head -n1 | cut -d: -f1)
+    apply1=$(grep -nF -- '== apply 1/5' "$G15_RM" | head -n1 | cut -d: -f1)
+    first_mut=$(grep -nE -- '"(DELETE|PUT|POST)"|ALTER TABLE|UPDATE media_requests|qbt\.stop\(torrent_hash\)' "$G15_RM" \
+        | grep -vE '^[0-9]+:[[:space:]]*#' | head -n1 | cut -d: -f1)
+    order_ok=0
+    if [ -n "$fp_calc" ] && [ -n "$fp_gate" ] && [ -n "$confirm" ] && [ -n "$apply1" ] \
+       && [ "$fp_calc" -lt "$fp_gate" ] && [ "$fp_gate" -lt "$apply1" ] \
+       && [ "$confirm" -lt "$apply1" ]; then
+        order_ok=1
+    fi
+    [ "$order_ok" -eq 1 ] || g15_bad="$g15_bad [fingerprint-or-confirm-not-before-apply]"
+    mut_ok=0
+    if [ -n "$first_mut" ] && [ -n "$fp_gate" ] && [ "$first_mut" -gt "$fp_gate" ]; then
+        mut_ok=1
+    fi
+    [ "$mut_ok" -eq 1 ] || g15_bad="$g15_bad [write-call-before-fingerprint-gate]"
+
+    # no bare rm of a library file: no shell rm (command word or argv literal),
+    # no Python file removal. The widened rm pattern also catches "rm" argv items
+    # that tests/test_media_remove.py §9 would miss.
+    if grep -qE '(^|[^[:alnum:]_])rm([^[:alnum:]_]|$)' <<<"$g15_code"; then
+        g15_bad="$g15_bad [bare-rm]"
+    fi
+    if grep -qE 'os\.(remove|unlink|rmdir)|shutil\.rmtree|rmtree|\.unlink\(' <<<"$g15_code"; then
+        g15_bad="$g15_bad [python-file-removal]"
+    fi
+
+    # every deletion goes through an owner API
+    q=$(grep -F -A1 -- '/api/v3/movie/%s?deleteFiles=true&addImportExclusion=true' "$G15_RM")
+    grep -qF -- '"DELETE")' <<<"$q" || g15_bad="$g15_bad [no-radarr-whole-entry-DELETE]"
+    grep -qF -- 'rd_call("/api/v3/moviefile/%s" % file_id, "DELETE")' "$G15_RM" \
+        || g15_bad="$g15_bad [no-radarr-moviefile-DELETE]"
+    q=$(grep -F -A1 -- '/api/v3/queue/%s?removeFromClient=false&blocklist=false' "$G15_RM")
+    grep -qF -- '"DELETE")' <<<"$q" || g15_bad="$g15_bad [no-radarr-queue-DELETE]"
+    grep -qF -- '["bash", QBT_ADMIN, "--remove-torrent", torrent["name"], "--yes"]' "$G15_RM" \
+        || g15_bad="$g15_bad [no-qbt_admin---remove-torrent]"
+    grep -qF -- '["bash", JF_ADMIN, "--remove-item", title, "--apply"]' "$G15_RM" \
+        || g15_bad="$g15_bad [no-jellyfin---remove-item-apply]"
+
+    # jellyfin_admin.sh --remove-item: plan unless --apply, which only the
+    # remove-item action may use
+    grep -qF -- '--server-name|--remove-item)' "$G15_JF" || g15_bad="$g15_bad [no-remove-item-parse]"
+    grep -qE '^APPLY=0$' "$G15_JF" || g15_bad="$g15_bad [jf-APPLY-not-0-by-default]"
+    grep -qE -- '--apply\) APPLY=1 ;;' "$G15_JF" || g15_bad="$g15_bad [jf-no---apply-sets-APPLY]"
+    grep -qF -- 'if [ "$APPLY" -eq 1 ] && [ "$ACTION" != "--remove-item" ]; then' "$G15_JF" \
+        || g15_bad="$g15_bad [jf---apply-not-limited-to-remove-item]"
+    grep -qF -- '"/Items/" + urllib.parse.quote(item_id, safe=""),' <<<"$g15_jf" \
+        || g15_bad="$g15_bad [no-jellyfin-DELETE-target]"
+    grep -qF -- 'token, "DELETE")' <<<"$g15_jf" || g15_bad="$g15_bad [no-jellyfin-DELETE]"
+    jp=$(grep -nF -- 'if not apply_delete:' <<<"$g15_jf" | head -n1 | cut -d: -f1)
+    jd=$(grep -nF -- 'token, "DELETE")' <<<"$g15_jf" | head -n1 | cut -d: -f1)
+    jf_ok=0
+    if [ -n "$jp" ] && [ -n "$jd" ] && [ "$jp" -lt "$jd" ]; then
+        jf_ok=1
+    fi
+    [ "$jf_ok" -eq 1 ] || g15_bad="$g15_bad [jf-DELETE-not-behind-plan-gate]"
+    if grep -qE '(^|[^[:alnum:]_])rm([^[:alnum:]_]|$)|os\.(remove|unlink)|rmtree' <<<"$g15_jf"; then
+        g15_bad="$g15_bad [jf-remove-item-rm]"
+    fi
+
+    if [ -z "$g15_bad" ]; then
+        pass "G15 media_remove.sh is plan-by-default with the yes+plan / literal-yes gate, refuses a changed fingerprint before any write, has no bare rm, deletes only via APIs; jellyfin_admin.sh --remove-item is plan-by-default"
+    else
+        fail "G15 media removal safety:$g15_bad"
     fi
 fi
 

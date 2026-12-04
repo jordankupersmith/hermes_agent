@@ -13,6 +13,7 @@ python3 tests/test_qbt.py           # qbt_admin.sh      — category path mode (
 python3 tests/test_qbt_pw.py        # qbt_admin.sh      — --set-password (fix 71)
 python3 tests/test_library_status.py # library_status.sh — verdicts + fixes
 python3 tests/test_media_research.py # phase5_apply.sh — media-research (fix 93)
+python3 tests/test_media_remove.py   # media_remove.sh  — removal end states (backlog §2)
 ```
 
 | Test | What it proves |
@@ -23,6 +24,7 @@ python3 tests/test_media_research.py # phase5_apply.sh — media-research (fix 9
 | `test_qbt.py` | A category `savePath` is **not** used for a *arr add unless `use_category_paths_in_manual_mode` is on (qBt default off, and Radarr sends no `savepath`/`autoTMM`). Covers the check/verify branches, an empty category path, and the idempotent already-on case (fix 69). |
 | `test_qbt_pw.py` | `--set-password` must be one atomic repair. Fake qBittorrent (session cookie, ban switch, a setPreferences that can be rejected **or silently ignored**) and fake Radarr (save-time client test, `testall` that checks the stored password). Proves the new value with a **fresh** login, that nothing changes when the current password is wrong, and every exit code 4/5/6/7/8/9/10 (fix 71). Also covers `--import-downloads` → `DownloadedMoviesScan`. |
 | `test_library_status.py` | Every verdict branch (YES / PARTLY / STUCK / downloading / NO / unknown title), the download-client host warning, password injection (without echoing it), that `--retry` selects only parked rows, and that a run with a write flag reports `ACTION TAKEN` from the pre-action snapshot instead of repeating `STUCK` (fix 68). |
+| `test_media_remove.py` | `media_remove.sh` end states, run for real against mock Radarr/qBittorrent/Jellyfin and a temp assistant DB (real `media_assistant.py` schema and `mark_ready`). Default whole-entry delete: Radarr 404 with an import exclusion, torrent and Jellyfin item gone, row `removed` with `announced_ready=1`, and no re-announce. `--file-only`: entry kept with `hasFile=false`, `monitored=false`, no movieFile. Plan mode makes only GET/HEAD calls and writes nothing. Ambiguous title, changed fingerprint, missing `--yes` and an active download refuse with zero writes. A failed Jellyfin step exits 1 with residue reported, and a re-run from a fresh plan completes. An absent torrent is noted, not fatal. Static check: no bare `rm` (backlog §2). |
 | `test_media_research.py` | The nightly `media-research` re-search (fix 93): only `hasFile=false AND monitored=true` titles reach one `MoviesSearch` command with the exact sorted ids (never `MissingMoviesSearch`; the two unmonitored deleted films and any file-owning movie are excluded); zero missing posts nothing; a Radarr 500 or unreachable Radarr exits non-zero and leaves the state byte-identical; a missing/empty `<ApiKey>` sends no request; `landed`/`still` come from the previous state; the API key appears in no stdout, stderr, log or state; log and state are 0600, the state dir 0700. |
 
 `test_library_status.py` locates each embedded block by a **content marker**, not

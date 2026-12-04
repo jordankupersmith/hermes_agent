@@ -238,6 +238,39 @@ optional best-effort keys that stay commented until populated. To see which
 keys the live file has, by **name only**:
 `sudo cut -d= -f1 /opt/media-assistant/.env`.
 
+### 3.9 `media_remove.sh` — remove one movie safely
+
+Never delete a library file with a bare `rm`. This script removes a movie only
+through the owner APIs (Radarr, qBittorrent, Jellyfin, then the assistant row).
+
+```bash
+# 1. Plan (default, no writes): prints Radarr facts, torrents, assistant rows, Jellyfin item and a fingerprint
+sudo bash media_remove.sh "Project Hail Mary"
+# 2a. Apply, interactive: type the literal word yes at the /dev/tty prompt
+sudo bash media_remove.sh "Project Hail Mary" --apply
+# 2b. Apply, non-interactive: both --yes and the fingerprint from step 1
+sudo bash media_remove.sh "Project Hail Mary" --apply --yes --plan <fingerprint>
+```
+
+Add `--id <radarrId>` when the title is ambiguous. Modes:
+
+- **Default (D6):** deletes the whole Radarr entry with its files and an import
+  exclusion, so lists and a future search cannot re-add it.
+- **`--file-only`:** deletes only the movie file and leaves the entry unmonitored.
+
+Apply order: Radarr queue entry → qBittorrent torrent with files → Radarr delete
+→ Jellyfin item → assistant row. A changed fingerprint refuses with zero writes.
+
+**Partial failure:** re-run the plan (step 1). It re-reads every service, so
+already-completed steps show as absent and the remaining ones are planned again.
+Then apply with the new fingerprint.
+
+**Assistant state:** the row becomes `removed`, a terminal state. It is excluded
+from active requests, never re-announced, and never flipped back. In Telegram,
+`/remove <title>` only prints these operator commands; the assistant has no sudo and
+never claims a deletion itself.
+
+
 ## 4. Common Failure Recovery Playbooks
 
 ### 4.1 qBittorrent auth ban or lost WebUI password

@@ -227,7 +227,18 @@ Details: manual **Step 10** (10a–10i).
       `config.xml`, never stored. State in `/var/lib/media-research/state.json` gives
       `landed`/`still` counts per run. Gates: `tests/test_media_research.py` (57 checks),
       guardrail G40 (22 mutations), `phase5_diag.sh` S11 timer checks.
-- [ ] **A supported deletion path, so removing a title cannot leave the stack lying to itself.**
+- [x] **A supported deletion path, so removing a title cannot leave the stack lying to itself.**
+      **Done 2026-12-04 — built (offline green; live apply/diag pending the owner).**
+      `media_remove.sh` (root-only, plan by default) resolves exactly one Radarr movie
+      (`--id` disambiguates) and prints a sha256 plan fingerprint. `--apply` needs a literal
+      `yes` at /dev/tty, or `--yes` AND `--plan <fingerprint>`; a changed fingerprint refuses
+      with zero writes. D6 default deletes the whole Radarr entry with files + import
+      exclusion; `--file-only` deletes the file and unmonitors. Apply order: Radarr queue ->
+      qBittorrent torrent with files -> Radarr delete -> Jellyfin item (`jellyfin_admin.sh
+      --remove-item`) -> assistant row `removed` (terminal). D3: `/remove` in Telegram only
+      relays the operator commands; no sudo in the assistant. Gates:
+      `tests/test_media_remove.py` (111 checks), `tests/test_media_assistant.py` (107),
+      guardrail G15 (22 mutations).
       Owner request 2026-12-03, after deleting *Ferris Bueller's Day Off* (Radarr
       id 2) and *The Breakfast Club* (id 3) by hand to free space: the files went
       away, Radarr logged `movieFileDeleted` and reported `hasFile=false` but left
@@ -257,7 +268,7 @@ Details: manual **Step 10** (10a–10i).
       "hasFile=false implies monitored=false" would be wrong — a legitimately wanted
       movie is exactly that state while it waits.
       Deletion must never be a bare `rm`: that is what produced this item.
-- [ ] **Store all media files in camelCase with no spaces (naming policy).**
+      Expose it to Hermes as one tool with an explicit confirmation step: a cheap
       Owner request 2026-12-02: library files and folders should use camelCase
       with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
       form (e.g. `Broken Flowers (2005)/Broken Flowers (2005) Bluray-1080p.mp4`).

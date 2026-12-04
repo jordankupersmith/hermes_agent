@@ -65,6 +65,15 @@ SECRET_KEY_HINTS = ("TOKEN", "API_KEY", "KEY", "PASS", "PASSWORD", "SECRET")
 DB_LOCK = threading.Lock()
 _STOP = threading.Event()
 
+# D3 (2026-12-04): /remove is operator-shell only. mediabot has no privilege
+# to run media_remove.sh and must never apply a deletion from chat. A follow-up
+# "sí" after a printed plan can only produce a reminder to run the printed
+# command; this small map holds that context for REMOVE_PENDING_TTL seconds and
+# can never trigger any write or subprocess.
+REMOVE_PENDING_TTL = 600
+_REMOVE_PENDING = {}                    # chat_id -> (expires_at, title)
+_REMOVE_PENDING_LOCK = threading.Lock()
+
 # Populated by load_config(); values are also used for redaction.
 CFG = {
     "TELEGRAM_BOT_TOKEN": "",
@@ -212,7 +221,7 @@ CREATE TABLE IF NOT EXISTS media_requests (
     radarr_id           INTEGER,
     sonarr_id           INTEGER,
     lidarr_id           INTEGER,
-    state               TEXT NOT NULL DEFAULT 'requested',
+    state               TEXT NOT NULL DEFAULT 'requested',  -- terminal: ready|expired|removed
     release_name        TEXT,
     media_path          TEXT,
     created_at          TEXT NOT NULL,
@@ -231,11 +240,28 @@ CREATE TABLE IF NOT EXISTS media_requests (
     timeout_6h_sent     INTEGER DEFAULT 0,
     timeout_48h_sent    INTEGER DEFAULT 0,
     subtitle_status     TEXT,
+    removed_at          TEXT,                     -- set when state='removed' (B1 apply writes it)
     error               TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mr_state ON media_requests(state);
 CREATE INDEX IF NOT EXISTS idx_mr_ext   ON media_requests(media_type, external_id);
 """
+
+
+def _migrate_schema(conn):
+    """Forward-only, idempotent column migrations for older databases.
+
+    CREATE TABLE IF NOT EXISTS does not add columns to a table created by an
+    earlier version, so the nullable ``removed_at`` column (written by B1's
+    media_remove.sh apply) is added here if absent. media_remove.sh performs
+    the same additive ALTER locally; both paths are safe to run repeatedly.
+    """
+    # r[1] is the column name; integer indexing works with sqlite3.Row AND with
+    # plain tuples (the WAL-fallback test wraps the connection, so row_factory
+    # is not propagated to the underlying cursor).
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(media_requests)")}
+    if "removed_at" not in cols:
+        conn.execute("ALTER TABLE media_requests ADD COLUMN removed_at TEXT")
 
 
 def open_db():
@@ -253,6 +279,7 @@ def open_db():
             pass
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
+    _migrate_schema(conn)
     conn.commit()
     return conn
 
@@ -313,11 +340,16 @@ def db_get(req_id):
 
 
 def db_active():
-    """Requests not yet in a terminal state (ready / expired)."""
+    """Requests not in a terminal state (ready / expired / removed).
+
+    ``removed`` is a permanent, operator-driven terminal state written by
+    media_remove.sh. It must be excluded here: otherwise a later sweep would
+    re-process the row, flip it back to ``ready`` and re-announce it (B3 / D3).
+    """
     with db_with() as c:
         rows = c.execute(
-            "SELECT * FROM media_requests WHERE state NOT IN ('ready','expired') "
-            "ORDER BY id").fetchall()
+            "SELECT * FROM media_requests WHERE state NOT IN "
+            "('ready','expired','removed') ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
 
@@ -342,6 +374,23 @@ def db_all_for_chat(chat_id):
             "SELECT * FROM media_requests WHERE chat_id=? ORDER BY id DESC LIMIT 50",
             (chat_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+def db_find_by_title(title):
+    """Read-only lookup of rows loosely matching ``title`` (for /remove's
+    optional state note). Never writes and never executes anything."""
+    key = norm_title(title)
+    if not key:
+        return []
+    with db_with() as c:
+        rows = c.execute("SELECT * FROM media_requests ORDER BY id").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        hay = norm_title("%s %s" % (d.get("title") or "", d.get("query") or ""))
+        if hay and key in hay:
+            out.append(d)
+    return out
 
 
 def db_find_jellyseerr(media_type, external_id):
@@ -760,6 +809,22 @@ def is_normalized(media_path, lines):
 # Hermes (local LLM) — per-user chat + NL request extraction
 # --------------------------------------------------------------------------- #
 
+# D3 (2026-12-04): the NL model may only *relay* the operator-shell removal
+# commands. It must never claim a deletion happened or invent ids/paths/fingerprint.
+# This guidance is appended to every system prompt that can produce Spanish text
+# (request extraction + plain chat), so even a cheap model stays within bounds.
+REMOVE_GUIDANCE = (
+    " Regla IMPORTANTE sobre /remove: el bot NUNCA ejecuta eliminaciones ni puede "
+    "confirmar que un título se borró. Ante una petición de borrar/quitar/eliminar "
+    "un título, NO afirmes que se eliminó, NO inventes ids, rutas ni huellas "
+    "(fingerprint). Responde solo con los comandos que el propietario debe ejecutar "
+    "en su terminal: 'sudo bash media_remove.sh \"<titulo>\"' (plan, imprime la "
+    "huella) y, con esa huella, 'sudo bash media_remove.sh \"<titulo>\" --apply "
+    "--plan <fingerprint>'. El comando /remove <titulo> muestra exactamente esos "
+    "comandos; el bot no aplica cambios."
+)
+
+
 EXTRACT_SYSTEM = (
     "Eres el clasificador de peticiones de un servidor doméstico Jellyfin/*arr. "
     "Responde SOLO con un objeto JSON (sin markdown, sin texto extra) con esta forma: "
@@ -768,6 +833,13 @@ EXTRACT_SYSTEM = (
     '"reply":"respuesta corta y amable en espanol si action es chat"}. '
     "Si el usuario quiere buscar/ver/anadir una pelicula, serie o cancion, "
     'usa action="request" y media_type correcto. Si no, action="chat" con reply util.'
+    + REMOVE_GUIDANCE
+)
+
+
+CHAT_SYSTEM = (
+    "Eres un asistente util doméstico, responde en espanol de forma breve."
+    + REMOVE_GUIDANCE
 )
 
 
@@ -909,6 +981,22 @@ def tg_send(chat_id, text):
                            "disable_web_page_preview": "true"})
 
 
+def tg_send_plain(chat_id, text):
+    """Send text WITHOUT Markdown so exact copy-paste commands stay literal.
+
+    /remove relays shell commands to the owner's terminal. Their arguments
+    (e.g. ``media_remove.sh``) contain '_' which Telegram's legacy Markdown
+    would mangle, so the /remove plan reply and its "sí" reminder must not be
+    parsed as Markdown (D3).
+    """
+    if not text:
+        return
+    if len(text) > 4000:
+        text = text[:3990] + "..."
+    tg_api("sendMessage", {"chat_id": chat_id, "text": text,
+                           "disable_web_page_preview": "true"})
+
+
 def tg_get_updates(offset, timeout):
     token = CFG["TELEGRAM_BOT_TOKEN"]
     if not token:
@@ -1007,6 +1095,112 @@ def create_request(chat_id, user_id, media_type, query, source="telegram",
 
 
 # --------------------------------------------------------------------------- #
+# /remove — operator-shell relay (D3, 2026-12-04)
+#
+# mediabot has NO privilege to delete anything: media_remove.sh is root-only and
+# is NEVER executed here. /remove only *prints* the exact commands the owner
+# must run in their own shell. No subprocess, no sudo, no shell execution, and
+# the daemon never claims a deletion happened or invents a fingerprint.
+# --------------------------------------------------------------------------- #
+
+REMOVE_REMINDER = (
+    "No se ha eliminado nada. El propietario tiene que ejecutar en su terminal "
+    "el comando del plan y, con la huella que imprima, el comando --apply --plan "
+    "que te mostré antes. Un 'sí' aquí no aplica ningún cambio: el bot no puede "
+    "borrar ni confirmar el borrado."
+)
+
+
+def _sh_display_title(title):
+    """Escape a title for *display* inside a double-quoted shell argument.
+
+    The command is only ever printed, never executed. Escaping keeps the text
+    the owner copies well-formed and injection-free; normal titles are unchanged.
+    """
+    return (str(title).replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+            .replace("\n", " ")
+            .replace("\r", " "))
+
+
+def remove_plan_command(title):
+    """Exact read-only plan command the owner runs first."""
+    return 'sudo bash media_remove.sh "%s"' % _sh_display_title(title)
+
+
+def remove_apply_command(title):
+    """Exact apply command; <fingerprint> is the value the plan prints.
+
+    The daemon cannot know the fingerprint (it never runs media_remove.sh), so
+    it stays a literal placeholder — never an invented hash.
+    """
+    return ('sudo bash media_remove.sh "%s" --apply --plan <fingerprint>'
+            % _sh_display_title(title))
+
+
+def build_remove_reply(title, rows=None):
+    """Compose the /remove reply: explanation + both exact commands.
+
+    It never claims the title was removed and never invents ids, paths or a
+    fingerprint. ``rows`` (optional) is a read-only list of matching
+    media_requests rows whose real state/id may be mentioned.
+    """
+    lines = [
+        "No puedo eliminar títulos desde el chat: el bot corre como mediabot, "
+        "sin privilegios, y la eliminación solo la ejecuta el propietario en su "
+        "terminal. Yo solo muestro los comandos exactos:",
+        "",
+        "1) Plan, solo lectura (imprime la huella/fingerprint):",
+        remove_plan_command(title),
+        "",
+        "2) Aplicar, sustituyendo <fingerprint> por la huella que imprimió el paso 1:",
+        remove_apply_command(title),
+        "",
+        "No se ha eliminado nada: esos comandos los ejecuta el propietario, no yo. "
+        "No inventes ids, rutas ni la huella; cópiala del plan. Un 'sí' aquí no "
+        "aplica nada.",
+    ]
+    if rows:
+        lines.append("")
+        lines.append("Estado actual en la base (solo lectura):")
+        for r in rows[:10]:
+            lines.append("  #%d %s — %s" % (
+                r["id"], r["state"], r.get("title") or r.get("query") or "?"))
+    return "\n".join(lines)
+
+
+def is_affirmative(text):
+    """True for a short confirmation like 'sí' (used only with a pending /remove)."""
+    t = (text or "").strip().lower().strip("¡!¿?.,;: ")
+    return t in (
+        "sí", "si", "yes", "vale", "ok", "okay", "dale", "de acuerdo",
+        "confirmo", "confirmar", "aplicar", "apply", "adelante", "hazlo",
+        "correcto", "claro", "claro que sí", "por supuesto", "así es", "exacto",
+    )
+
+
+def note_remove_pending(chat_id, title):
+    """Record that a /remove plan was shown, so a follow-up 'sí' can only remind."""
+    with _REMOVE_PENDING_LOCK:
+        _REMOVE_PENDING[chat_id] = (time.time() + REMOVE_PENDING_TTL, title)
+
+
+def pending_remove(chat_id):
+    """Return the pending title for chat_id, or None when absent/expired."""
+    with _REMOVE_PENDING_LOCK:
+        entry = _REMOVE_PENDING.get(chat_id)
+        if not entry:
+            return None
+        expires_at, title = entry
+        if time.time() >= expires_at:
+            _REMOVE_PENDING.pop(chat_id, None)
+            return None
+        return title
+
+
+# --------------------------------------------------------------------------- #
 # Telegram command / message handling
 # --------------------------------------------------------------------------- #
 
@@ -1021,7 +1215,19 @@ def handle_command(chat_id, user_id, text):
                 "/tv Nombre (temporada N)\n"
                 "/music Nombre\n"
                 "/status — estado de tus peticiones\n"
-                "/requests — lista reciente")
+                "/requests — lista reciente\n"
+                "/remove Nombre — comandos para eliminar "
+                "(los ejecuta el propietario)")
+        return
+    if cmd == "remove":
+        if not arg:
+            tg_send_plain(chat_id, "Uso: /remove Nombre")
+            return
+        # Read-only relay: never run media_remove.sh, never apply, never claim
+        # a deletion. Only print the exact plan + apply commands (D3).
+        rows = db_find_by_title(arg)
+        tg_send_plain(chat_id, build_remove_reply(arg, rows))
+        note_remove_pending(chat_id, arg)
         return
     if cmd == "movie":
         if not arg:
@@ -1069,22 +1275,26 @@ def handle_command(chat_id, user_id, text):
 
 
 def handle_natural(chat_id, user_id, text):
+    # D3: an affirmative after a /remove plan must NEVER apply anything. Within
+    # the pending TTL it can only produce a reminder to run the printed command
+    # in the owner's shell; it never reaches Hermes or the request state machine.
+    if is_affirmative(text) and pending_remove(chat_id) is not None:
+        tg_send_plain(chat_id, REMOVE_REMINDER)
+        return
     parsed = extract_request(user_id, text)
     if parsed.get("action") == "request" and parsed.get("media_type") in (
             "movie", "tv", "music"):
         q = parsed.get("query") or text
         create_request(chat_id, user_id, parsed["media_type"], q)
         return
-    # Plain chat: forward to Hermes and echo the reply.
+    # Plain chat: forward to Hermes and echo the reply. CHAT_SYSTEM carries the
+    # D3 relay-only guidance so a cheap model never claims a deletion happened.
     reply = parsed.get("reply")
     if not reply:
-        content = hermes_chat(user_id,
-                              "Eres un asistente util doméstico, responde en "
-                              "espanol de forma breve.", text, CFG["HERMES_MODEL"])
+        content = hermes_chat(user_id, CHAT_SYSTEM, text, CFG["HERMES_MODEL"])
         if content is None:
             content = hermes_chat(
-                user_id, "Eres un asistente util doméstico, responde en "
-                "espanol de forma breve.", text, CFG["HERMES_FALLBACK_MODEL"])
+                user_id, CHAT_SYSTEM, text, CFG["HERMES_FALLBACK_MODEL"])
         reply = content
     tg_send(chat_id, reply or "Lo siento, no pude responder.")
 
@@ -1207,6 +1417,12 @@ def process_request(req, torrents, norm_lines):
     media_type = req["media_type"]
     state = req["state"]
     now = now_iso()
+
+    # 'removed' is a permanent terminal state (B1 / D3). db_active() already
+    # excludes it, but guard here too so a stray/direct call can never send a
+    # Telegram message or flip the row back to an active state.
+    if state == "removed":
+        return
 
     # ---- FOUND detection (qBittorrent match is the primary signal) ----------
     torrent = find_torrent(torrents, req)
@@ -1349,6 +1565,13 @@ def process_request(req, torrents, norm_lines):
 
 
 def mark_ready(req, media_type, now, optimizing=False):
+    # A removed row is a permanent, operator-driven terminal state. It must
+    # never be re-announced nor flipped back to 'ready', even if
+    # announced_ready was somehow cleared. This guard comes BEFORE the
+    # announced_ready short-circuit because that branch would otherwise run
+    # db_update(state='ready') on a removed row (B3 / D3).
+    if req.get("state") == "removed":
+        return
     if req["announced_ready"]:
         # Already announced; just ensure terminal state is set.
         db_update(req["id"], state="ready")

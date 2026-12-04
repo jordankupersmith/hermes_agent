@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 #
 # Jellyfin admin actions that need no GUI: trigger the mandatory library scan
-# after a media change, and set the server name (S5 shows a container id).
+# after a media change, set the server name, or remove one exact library item.
 #
 #   sudo bash jellyfin_admin.sh --show
 #   sudo bash jellyfin_admin.sh --scan
 #   sudo bash jellyfin_admin.sh --subs          (# what the TV will offer)
 #   sudo bash jellyfin_admin.sh --server-name "Family Media"
+#   sudo bash jellyfin_admin.sh --remove-item "Project Hail Mary" [--apply]
+#
+# --remove-item is a plan unless --apply is present. It resolves exactly one
+# movie, prints its id/name/path, then uses DELETE /Items/<id> and reads it back.
+# It never removes a file directly: Jellyfin owns the library deletion.
 #
 # How it authenticates without a key in .env: it reads an EXISTING API key out
 # of Jellyfin's own database *inside the VM* and uses it there. The token never
@@ -21,29 +26,60 @@ set -uo pipefail
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes
    -o UserKnownHostsFile=/etc/media-vm/known_hosts)
 VM=jordan@192.168.122.10
-ACTION="${1:-}"
+ACTION=""
+NEWNAME=""
+APPLY=0
 
+usage() {
+    cat <<'USAGE'
+usage: sudo bash jellyfin_admin.sh --show
+       sudo bash jellyfin_admin.sh --scan
+       sudo bash jellyfin_admin.sh --subs
+       sudo bash jellyfin_admin.sh --server-name "Family Media"
+       sudo bash jellyfin_admin.sh --remove-item "Movie Title" [--apply]
+
+  --remove-item  plan only by default; --apply deletes through Jellyfin's API.
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --show|--scan|--subs)
+            [ -z "$ACTION" ] || { echo "only one action is allowed" >&2; exit 2; }
+            ACTION="$1" ;;
+        --server-name|--remove-item)
+            [ -z "$ACTION" ] || { echo "only one action is allowed" >&2; exit 2; }
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "$1 needs a value" >&2; exit 2; }
+            ACTION="$1"; NEWNAME="$2"; shift ;;
+        --apply) APPLY=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+[ -n "$ACTION" ] || { usage >&2; exit 2; }
+if [ "$APPLY" -eq 1 ] && [ "$ACTION" != "--remove-item" ]; then
+    echo "--apply is only valid with --remove-item" >&2; exit 2
+fi
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo bash $0" >&2; exit 1; }
 
-case "$ACTION" in
-    --show|--scan|--subs|--server-name) : ;;
-    *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
-esac
-
-NEWNAME="${2:-}"
-[ "$ACTION" = "--server-name" ] && [ -n "$NEWNAME" ] \
-    || { [ "$ACTION" = "--server-name" ] && { echo "need a name" >&2; exit 1; }; }
-
 ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
-    "sudo env JF_ACTION='$ACTION' JF_NEWNAME='$NEWNAME' python3 -" <<'PY'
-import json, os, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request
+    "sudo env JF_ACTION=$(printf %q "$ACTION") JF_NEWNAME=$(printf %q "$NEWNAME") JF_APPLY=$APPLY JF_OUTPUT=$(printf %q "${JF_OUTPUT:-}") python3 -" <<'PY'
+import json, os, re, sqlite3, subprocess, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request
 
 BASE = None
 DB   = "/data/config/jellyfin/data/jellyfin.db"
 act  = os.environ.get("JF_ACTION", "--show")
 name = os.environ.get("JF_NEWNAME", "")
+apply_delete = os.environ.get("JF_APPLY", "0") == "1"
+json_output = os.environ.get("JF_OUTPUT", "") == "json"
 
 def out(*a): print(*a, flush=True)
+def json_status(status, item=None):
+    if json_output:
+        out(json.dumps({"status": status, "item": item}, ensure_ascii=False))
 
 # The compose file publishes "192.168.122.10:8096:8096/tcp", so Docker binds
 # ONLY the VM's LAN address: 127.0.0.1:8096 refuses inside the VM by design
@@ -67,7 +103,7 @@ if BASE is None:
     sys.exit(5)
 out("  endpoint: %s" % BASE)
 
-def api(path, token=None, method="GET", body=None):
+def api(path, token=None, method="GET", body=None, allow=()):
     req = urllib.request.Request(BASE + path, method=method)
     if token:
         req.add_header("X-Emby-Token", token)
@@ -78,8 +114,17 @@ def api(path, token=None, method="GET", body=None):
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
-            return r.status, (json.loads(raw) if raw else None)
+            try:
+                return r.status, (json.loads(raw) if raw else None)
+            except Exception:
+                return r.status, None
     except urllib.error.HTTPError as e:
+        if e.code in allow:
+            raw = e.read()
+            try:
+                return e.code, (json.loads(raw) if raw else None)
+            except Exception:
+                return e.code, None
         out("  HTTP %s from %s" % (e.code, path))
         if e.code in (401, 403):
             out("  the API key read from jellyfin.db was rejected (revoked or scoped).")
@@ -213,6 +258,77 @@ if act == "--subs":
         else:
             out("    verdict: %d Spanish subtitle stream(s) indexed" % spanish)
     sys.exit(1 if missing else 0)
+
+if act == "--remove-item":
+    def norm(value):
+        return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+    # SearchTerm is only a server-side pre-filter. Apply the same normalised
+    # exact-then-substring rule locally, and never guess between two movies.
+    q = ("?Recursive=true&IncludeItemTypes=Movie&Fields=Path&Limit=200"
+         "&SearchTerm=" + urllib.parse.quote(name))
+    st, data = api("/Items" + q, token)
+    items = (data or {}).get("Items") or []
+    if not items:
+        st, users = api("/Users", token)
+        for u in users or []:
+            if not u.get("Id"):
+                continue
+            st, data = api("/Users/%s/Items%s" % (u["Id"], q), token)
+            items = (data or {}).get("Items") or []
+            if items:
+                break
+    hits = [it for it in items if norm(name) and norm(name) in norm(it.get("Name"))]
+    exact = [it for it in hits if norm(it.get("Name")) == norm(name)]
+    if exact:
+        hits = exact
+    if not hits:
+        json_status("not_found")
+        out("  no Jellyfin movie matching %r" % name)
+        if apply_delete:
+            out("  already removed from Jellyfin")
+            sys.exit(0)
+        sys.exit(6)
+    if len(hits) != 1:
+        json_status("ambiguous")
+        out("  %d Jellyfin movies match %r — be more specific:" % (len(hits), name))
+        for it in hits:
+            out("    id=%s name=%r path=%s" %
+                (it.get("Id"), it.get("Name"), it.get("Path")))
+        sys.exit(3)
+
+    it = hits[0]
+    item_id = str(it.get("Id") or "")
+    if not item_id:
+        json_status("unresolved")
+        out("  Jellyfin returned a matching movie with no Id — refusing")
+        sys.exit(3)
+    item = {"id": item_id, "name": it.get("Name"), "path": it.get("Path")}
+    out("  Jellyfin item:")
+    out("    id   : %s" % item_id)
+    out("    name : %s" % item.get("name"))
+    out("    path : %s" % item.get("path"))
+    if not apply_delete:
+        json_status("ok", item)
+        out("  PLAN only — nothing written; re-run with --apply to delete this item")
+        sys.exit(0)
+
+    st, _ = api("/Items/" + urllib.parse.quote(item_id, safe=""),
+                token, "DELETE")
+    if st not in (200, 202, 204):
+        json_status("failed", item)
+        out("  DELETE /Items/%s returned HTTP %s" % (item_id, st))
+        sys.exit(7)
+    # A 204 is not proof. The item must be absent when read back by its id.
+    st2, _ = api("/Items/" + urllib.parse.quote(item_id, safe=""),
+                 token, allow=(404,))
+    if st2 != 404:
+        json_status("failed", item)
+        out("  read-back still returns HTTP %s for item %s" % (st2, item_id))
+        sys.exit(4)
+    json_status("removed", item)
+    out("  removed Jellyfin item %s; read-back: HTTP 404" % item_id)
+    sys.exit(0)
 
 if act == "--scan":
     st, _ = api("/Library/Refresh", token, "POST")
