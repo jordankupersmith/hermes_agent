@@ -277,7 +277,13 @@ Details: manual **Step 10** (10a–10i).
       "hasFile=false implies monitored=false" would be wrong — a legitimately wanted
       movie is exactly that state while it waits.
       Deletion must never be a bare `rm`: that is what produced this item.
-      state drift a script should own.
+- [x] **Store all media files in camelCase with no spaces (naming policy).**
+      DONE 2026-12-04 (item 4): Radarr cannot strip spaces natively
+      (`{Movie CleanTitle}` keeps them), so the owner chose a post-processing
+      renamer, `media-rename`, instead of Radarr naming. Live migration of the
+      5 films is done (no library path has a space; Radarr, Bazarr sidecars and
+      Jellyfin updated; normalizer did not re-remux). Host `phase5_apply.sh` and
+      `phase5_diag.sh` are pending the owner.
       Owner request 2026-12-02: library files and folders should use camelCase
       with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
       form (e.g. `Broken Flowers (2005)/Broken Flowers (2005) Bluray-1080p.mp4`).

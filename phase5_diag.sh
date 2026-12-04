@@ -898,6 +898,33 @@ MRKEYEOF
         NOKEY)  fail "no <ApiKey> in radarr config.xml — key-leak check cannot run" ;;
         *)      fail "media-research key-leak check inconclusive (${MRKEY:-no output})" ;;
     esac
+    # D2b — post-processing PascalCase renamer (media-rename). It shares the
+    # media-normalize flock, so a rename never races a remux.
+    MRNS="$(vmrun "sudo stat -c '%U:%G %a' /usr/local/sbin/media-rename 2>/dev/null")"
+    [ "$MRNS" = "root:root 700" ] && pass "media-rename script root:root 700" \
+                                 || fail "media-rename script: ${MRNS:-absent}"
+    MRNT="$(vmrun 'systemctl is-active media-rename.timer 2>/dev/null')"
+    MRNE="$(vmrun 'systemctl is-enabled media-rename.timer 2>/dev/null')"
+    [ "$MRNT" = "active" ] && [ "$MRNE" = "enabled" ] \
+        && pass "media-rename.timer active + enabled (15-min sweep)" \
+        || fail "media-rename.timer is-active='${MRNT:-absent}' is-enabled='${MRNE:-absent}' (want active + enabled)"
+    # no-space policy: no library path under /data/media/movies may contain a
+    # space. Jellyfin's own <video>.trickplay/ cache holds "320 - 10x10" folders;
+    # those are not library paths, so the subtree below them is pruned. The
+    # remote find reports its own exit code: an unreadable tree is a FAIL.
+    SPCRAW="$(vmrun "sudo find /data/media/movies -path '*.trickplay/*' -prune -o -name '* *' -print; echo \"FIND_RC=\$?\"")"
+    SPCRC="$(printf '%s\n' "$SPCRAW" | sed -n 's/^FIND_RC=//p')"
+    SPCL="$(printf '%s\n' "$SPCRAW" | grep -v '^FIND_RC=' | grep -v '^$' || true)"
+    if [ "$SPCRC" != "0" ]; then
+        fail "no-space check could not list /data/media/movies (find rc='${SPCRC:-none}')"
+    elif [ -z "$SPCL" ]; then
+        pass "no library path under /data/media/movies contains a space"
+    else
+        SPCN="$(printf '%s\n' "$SPCL" | wc -l)"
+        fail "$SPCN library path(s) under /data/media/movies contain a space (PascalCase/no-space policy):"
+        printf '%s\n' "$SPCL" | head -n 10 | sed 's/^/         /'
+        [ "$SPCN" -gt 10 ] && echo "         ... ($((SPCN - 10)) more not shown)"
+    fi
 else
     note "S11 skipped (VM unreachable)"
 fi

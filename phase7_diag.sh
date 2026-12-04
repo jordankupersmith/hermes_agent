@@ -18,7 +18,7 @@
 #     COPY of the assistant DB, and read-only git queries.
 #
 # CHECKS (S1–S11):
-#   S1  host & VM service matrix: 12 host units (enabled+active), 6 in-VM
+#   S1  host & VM service matrix: 12 host units (enabled+active), 7 in-VM
 #       units (active), 9 docker containers (Up, not unhealthy/restarting;
 #       gluetun+qbittorrent start-gated on vpn.env credentials)
 #   S2  listener & LAN surface audit: only :22/:8096/:8443 TCP and
@@ -171,7 +171,7 @@ for U in "${HOST_UNITS[@]}"; do
 done
 
 if [ "$SSH_UP" -eq 1 ]; then
-    VM_UNITS=(docker ufw torrent-port-guard.service media-normalize.timer media-normalize.path media-research.timer)
+    VM_UNITS=(docker ufw torrent-port-guard.service media-normalize.timer media-normalize.path media-research.timer media-rename.timer)
     for U in "${VM_UNITS[@]}"; do
         A="$(vmrun "systemctl is-active $U" 2>/dev/null)"
         [ "$A" = "active" ] && pass "media-vm: $U active" \

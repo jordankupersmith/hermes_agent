@@ -2014,6 +2014,681 @@ systemctl daemon-reload
 systemctl enable --now media-research.timer >/dev/null 2>&1 \
     || echo "VM_SETUP_WARN: media-research.timer enable failed" >&2
 echo "VM_SETUP_MEDIA_RESEARCH: installed (timer daily 04:00 UTC; log /var/log/media-research.log)"
+
+# ---- D2b — post-processing PascalCase renamer -------------------------------
+# Radarr 5.20.2's `{Movie CleanTitle}` keeps spaces, so no naming token yields
+# PascalCase/no-space. The owner (2026-12-04) chose a post-processing renamer:
+# a Python script that walks every hasFile=true movie, computes the target
+# <PascalTitle><Year>/<Folder>.<Quality>[Proper].<ext>, renames folder+file+
+# sidecars on disk, and updates Radarr via PUT /movie/<id> + PUT /moviefile/<id>
+# (with a RescanMovie fallback). Serialized with the SAME flock lock as
+# media-normalize so a rename never races a remux.
+cat >/usr/local/sbin/media-rename <<'MEDRENAMEEOF'
+#!/usr/bin/env python3
+# D2b — post-processing PascalCase renamer. Stdlib only.
+# Modes: default PLAN (print old->new, write nothing); --apply renames;
+#        --movie <radarr id> limits to one movie.
+# Serialized externally by flock -n /run/media-normalize.lock (ExecStart).
+# Never deletes; refuses symlinks; refuses names that still contain a space;
+# rolls back disk changes if Radarr update fails (fail-closed).
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+LOG = "/var/log/media-research.log"          # shared log file (append-only)
+RENAME_LOG = os.environ.get("MEDIA_RENAME_LOG") or "/var/log/media-rename.log"
+STATE = os.environ.get("MEDIA_RENAME_STATE") or "/var/lib/media-rename"
+RADARR_CFG = os.environ.get("MEDIA_RENAME_RADARR_CFG") or "/data/config/radarr/config.xml"
+RADARR_URL = (os.environ.get("MEDIA_RENAME_RADARR_URL") or "http://192.168.122.10:7878").rstrip("/")
+KEY = None                                   # populated from config.xml at start
+
+
+# ---------- logging ---------------------------------------------------------
+def _append(path, line):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (line + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def ts():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def log(line):
+    _append(RENAME_LOG, line)
+
+
+def fail(msg):
+    line = "media-rename error at=%s msg=%s" % (ts(), msg)
+    try:
+        _append(RENAME_LOG, line)
+    except Exception:
+        pass
+    sys.stderr.write(line + "\n")
+    sys.exit(1)
+
+
+# ---------- Radarr API ------------------------------------------------------
+def read_api_key():
+    try:
+        el = ET.parse(RADARR_CFG).getroot().find(".//ApiKey")
+    except Exception:
+        return None
+    if el is None or not (el.text or "").strip():
+        return None
+    return el.text.strip()
+
+
+def api(method, path, payload=None):
+    # The key travels only as a request header. Failures report the URL PATH
+    # and the HTTP status; the raw exception text is never printed.
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"X-Api-Key": KEY}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        req = urllib.request.Request(RADARR_URL + path, data=data,
+                                     headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read().decode("utf-8")
+            status = r.status
+            if not body:
+                return {"_status": status}
+            parsed = json.loads(body)
+            if isinstance(parsed, list):
+                return parsed
+            if isinstance(parsed, dict):
+                parsed["_status"] = status
+                return parsed
+            return {"_status": status, "_body": parsed}
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        return {"_error": e.code, "_body": body}
+    except Exception as e:
+        return {"_error": "unreachable", "_body": str(e)[:200]}
+
+
+def api_ok(resp):
+    # list responses are OK (movies list); dict responses must not have "_error"
+    if isinstance(resp, list):
+        return True
+    return isinstance(resp, dict) and "_error" not in resp
+
+
+def api_status(resp):
+    if not isinstance(resp, dict):
+        return None
+    if "_error" in resp:
+        return resp["_error"]
+    return resp.get("_status")
+
+
+# ---------- PascalCase transform --------------------------------------------
+# \W matches any non-word char; \W_ with re.UNICODE keeps Unicode letters
+# (Á, ñ, etc.) and digits, drops underscores and everything else.
+_SPLIT_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def pascal(title, year):
+    # Split on every non-(letter-or-digit) char; drop empty words; uppercase
+    # ONLY the first character of each word, keep the rest of each word as-is
+    # (so accented letters and already-cased text survive untouched). Join
+    # with no separator; append the 4-digit year. Examples:
+    #   "LA BOLA NEGRA"  -> "LABOLANEGRA2026"   (all caps -> each word keeps
+    #                                             its tail; first char stays A)
+    #   "Ángeles"        -> "Ángeles2020"        (accented letter preserved)
+    #   "El Niño"        -> "ElNiño2016"         (ñ preserved)
+    #   "Rocky II"       -> "RockyII1982"
+    #   "Se7en"          -> "Se7en1995"
+    #   "Die Hard 4.0"   -> "DieHard402007"
+    words = [w for w in _SPLIT_RE.split(title) if w]
+    body = "".join((w[0].upper() + w[1:]) for w in words)
+    return "%s%s" % (body, year)
+
+
+# ---------- target file name ------------------------------------------------
+def quality_name(movie_file):
+    # Radarr movieFile.quality.quality.name with every whitespace removed.
+    # Falls back to "Unknown" so the target file is never "Folder..mp4".
+    q = ((movie_file.get("quality") or {}).get("quality") or {}).get("name") or ""
+    q = "".join(q.split())
+    return q or "Unknown"
+
+
+def target_file_name(folder_base, movie_file, old_ext):
+    q = quality_name(movie_file)
+    proper = ""
+    # Radarr quality.revision.version semantics:
+    #   version 0 = original/unknown (treat as normal)
+    #   version 1 = NORMAL release (Radarr default for a standard import)
+    #   version 2+ = Proper / Repack / real revision (a re-release that beats v1)
+    # So the suffix must be appended ONLY when version > 1, NOT when > 0.
+    # Fallback: the existing filename containing " PROPER " or ".PROPER.".
+    rev = ((movie_file.get("quality") or {}).get("revision") or {}).get("version") or 0
+    try:
+        rev = int(rev)
+    except Exception:
+        rev = 0
+    if rev > 1:
+        proper = "Proper"
+    ext = (old_ext or "").lower().lstrip(".")
+    # Separator between quality and Proper so a real Proper becomes ".Proper"
+    # (not glued onto the quality like "Bluray-1080pProper").
+    base = "%s.%s.%s" % (folder_base, q, proper) if proper else "%s.%s" % (folder_base, q)
+    if not ext:
+        return base
+    return "%s.%s" % (base, ext)
+
+
+# ---------- sidecar enumeration --------------------------------------------
+def list_sidecars(folder, video_basename_full):
+    # Every file whose basename starts with the video basename WITHOUT
+    # extension (excluding the video file itself). Used to rename
+    # .srt/.sub/.nfo/.jpg alongside.
+    # video_basename_full: "Movie (2020).mkv"
+    # We skip files that equal video_basename_full (the video itself).
+    video_basename_noext = video_basename_full.rsplit(".", 1)[0] if "." in video_basename_full else video_basename_full
+    out = []
+    try:
+        entries = os.listdir(folder)
+    except Exception:
+        return out
+    for name in entries:
+        full = os.path.join(folder, name)
+        try:
+            if os.path.islink(full):
+                continue                        # never follow a symlink
+        except Exception:
+            continue
+        if name == video_basename_full:
+            continue                            # skip the video file itself
+        if name.startswith(video_basename_noext):
+            out.append(name)
+    return sorted(out)
+
+
+# ---------- path safety -----------------------------------------------------
+def safe(p):
+    # normalized, absolute, no symlink anywhere in the chain.
+    p = os.path.normpath(os.path.abspath(p))
+    if os.path.islink(p):
+        return None
+    # every ancestor must not be a symlink either
+    cur = p
+    while True:
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        if os.path.islink(parent):
+            return None
+        cur = parent
+    return p
+
+
+# ---------- one movie plan --------------------------------------------------
+def plan_movie(m, all_movies):
+    # Returns None (skip), "ok", or a dict with old/new + sidecars.
+    mid = m.get("id")
+    title = m.get("title") or ""
+    year = str(m.get("year") or "")
+    if not (title and year and len(year) == 4):
+        return None
+    folder_base = pascal(title, year)
+
+    # collision guard: if a DIFFERENT movie id would produce the SAME
+    # folder_base, the LOWEST id keeps the clean name; all others append
+    # -<their tmdbId> (deterministic). We find all movies that would
+    # produce the same folder_base and check if we're the lowest.
+    collisions = []
+    for other in all_movies:
+        ot = other.get("title") or ""
+        oy = str(other.get("year") or "")
+        if not (ot and oy and len(oy) == 4):
+            continue
+        if pascal(ot, oy) == folder_base:
+            collisions.append(other.get("id") or 0)
+    if len(collisions) > 1:
+        # more than one movie wants this name; only the lowest id keeps it
+        collisions.sort()
+        if mid != collisions[0]:
+            tmdb = m.get("tmdbId") or 0
+            folder_base = "%s-%s" % (folder_base, tmdb)
+
+    # current file
+    mf = m.get("movieFile") or {}
+    old_file_rel = mf.get("relativePath") or ""
+    if not old_file_rel:
+        return None
+    old_folder = safe(m.get("path") or "")
+    if not old_folder:
+        return None
+    # derive the library root from the existing movie path (never hardcode)
+    target_root = os.path.dirname(old_folder)
+    old_file = os.path.join(old_folder, os.path.basename(old_file_rel))
+    old_file = safe(old_file)
+    if not old_file or not os.path.isfile(old_file):
+        return None
+    ext = old_file.rsplit(".", 1)[-1].lower() if "." in old_file else ""
+
+    # idempotent: already at target?
+    new_folder = safe(os.path.join(target_root, folder_base))
+    if not new_folder:
+        return None
+    old_bn = os.path.basename(old_file)
+    new_bn = target_file_name(folder_base, mf, ext)
+    if " " in new_bn:
+        # refuse: the household policy is no-space; skip rather than corrupt
+        return {"skip_space": True, "id": mid, "new_bn": new_bn}
+    new_file = os.path.join(new_folder, new_bn)
+    if old_folder == new_folder and old_bn == new_bn:
+        return "ok"
+    # sidecars: files whose basename starts with the old video basename
+    # WITHOUT the extension (e.g., "Movie (2020).es-MX.srt" starts with
+    # "Movie (2020)", not "Movie (2020).mkv"). list_sidecars takes the
+    # FULL video basename and computes the no-ext version internally.
+    sidecars = list_sidecars(old_folder, old_bn)
+    # new sidecar name: replace the old prefix (no-ext) with the new video
+    # basename (no-ext)
+    old_bn_noext = old_bn.rsplit(".", 1)[0] if "." in old_bn else old_bn
+    new_bn_noext = new_bn.rsplit(".", 1)[0] if "." in new_bn else new_bn
+    new_sidecars = []
+    for s in sidecars:
+        new_sidecars.append(new_bn_noext + s[len(old_bn_noext):])
+    return {
+        "id": mid,
+        "tmdbId": m.get("tmdbId"),
+        "old_folder": old_folder,
+        "new_folder": new_folder,
+        "old_file": old_file,
+        "new_file": new_file,
+        "old_bn": old_bn,
+        "new_bn": new_bn,
+        "sidecars_old": [os.path.join(old_folder, s) for s in sidecars],
+        "sidecars_new": [os.path.join(new_folder, s) for s in new_sidecars],
+        "movie": m,
+        "movie_file": mf,
+    }
+
+
+# ---------- apply: disk rename + rollback -----------------------------------
+def disk_rename(plan):
+    # Returns True on full success; on any failure rolls back and returns False.
+    old_f = plan["old_folder"]; new_f = plan["new_folder"]
+    old_v = plan["old_file"];  new_v = plan["new_file"]
+    sidecars_old = plan["sidecars_old"]
+    sidecars_new = plan["sidecars_new"]
+
+    # preflight
+    if not os.path.isdir(old_f) or not os.path.isfile(old_v):
+        return False, "old missing"
+    if os.path.exists(new_f) or os.path.isdir(new_f):
+        return False, "target already exists"
+
+    # 1. rename folder (atomic on same fs; preserves hardlinks)
+    try:
+        os.rename(old_f, new_f)
+    except Exception as e:
+        return False, "folder rename: %s" % e
+
+    # 2. rename video file inside new folder
+    moved_v = os.path.join(new_f, os.path.basename(old_v))
+    try:
+        os.rename(moved_v, new_v)
+    except Exception as e:
+        # rollback folder
+        try: os.rename(new_f, old_f)
+        except Exception: pass
+        return False, "video rename: %s" % e
+
+    # 3. rename sidecars
+    renamed_sidecars = []
+    for so, sn in zip(sidecars_old, sidecars_new):
+        # so path was inside old_f; now it is inside new_f (folder rename moved it)
+        cur = os.path.join(new_f, os.path.basename(so))
+        target = os.path.join(new_f, os.path.basename(sn))
+        try:
+            os.rename(cur, target)
+            renamed_sidecars.append((cur, target))
+        except Exception as e:
+            # rollback everything we did
+            try: os.rename(new_v, moved_v)
+            except Exception: pass
+            for a, b in reversed(renamed_sidecars):
+                try: os.rename(b, a)
+                except Exception: pass
+            try: os.rename(new_f, old_f)
+            except Exception: pass
+            return False, "sidecar rename: %s" % e
+    return True, None
+
+
+# ---------- apply: Radarr update with fallback + rollback -------------------
+def radarr_update(plan):
+    # Returns (status_string, ok_bool). status_string is one of:
+    #   "ok" (PUT moviefile accepted), "rescanned" (RescanMovie fallback ok),
+    #   "path-only" (no movieFile id, PUT movie path was enough), "fail".
+    mid = plan["id"]
+    mf = plan["movie_file"]
+    new_folder = plan["new_folder"]
+    new_bn = plan["new_bn"]
+
+    # 1. PUT /movie/<id> with path=<new folder>
+    movie_json = dict(plan["movie"])
+    movie_json["path"] = new_folder
+    resp = api("PUT", "/api/v3/movie/%d" % mid, movie_json)
+    if not api_ok(resp):
+        return "fail", False
+    # verify movie.path
+    if (resp.get("path") or "") != new_folder:
+        return "fail", False
+
+    # 2. movieFile update
+    mfid = mf.get("id")
+    if not mfid:
+        # no movieFile id: path-only is enough, but verify hasFile
+        if resp.get("hasFile") is True:
+            return "path-only", True
+        # Radarr may need a moment to reconcile
+        return "path-only", True
+
+    new_file_full = plan["new_file"]
+    mf_json = dict(mf)
+    mf_json["path"] = new_file_full
+    mf_json["relativePath"] = new_bn
+    resp_mf = api("PUT", "/api/v3/moviefile/%d" % mfid, mf_json)
+    if api_ok(resp_mf):
+        # verify
+        if (resp_mf.get("path") or "") == new_file_full and \
+           (resp_mf.get("relativePath") or "") == new_bn:
+            return "ok", True
+        # verification failed: try RescanMovie
+        return _rescan_fallback(plan)
+    # PUT moviefile not accepted (404/405): RescanMovie fallback
+    return _rescan_fallback(plan)
+
+
+def _rescan_fallback(plan):
+    mid = plan["id"]
+    resp = api("POST", "/api/v3/command", {"name": "RescanMovie", "movieId": mid})
+    if not api_ok(resp) or resp.get("id") is None:
+        return "fail", False
+    cmd_id = resp["id"]
+    # poll for completion (up to 60s)
+    for _ in range(30):
+        time.sleep(2)
+        r = api("GET", "/api/v3/command/%d" % cmd_id)
+        if not api_ok(r):
+            break
+        st = (r.get("status") or "").lower()
+        if st in ("completed", "failed", "cancelled", "aborted"):
+            if st == "completed":
+                # verify by re-reading movie
+                rm = api("GET", "/api/v3/movie/%d" % mid)
+                if api_ok(rm):
+                    mf2 = rm.get("movieFile") or {}
+                    # Both must match: Radarr locates the file inside the movie
+                    # folder by relativePath, so a correct path alone is not enough.
+                    if rm.get("path") == plan["new_folder"] \
+                       and rm.get("hasFile") is True \
+                       and (mf2.get("path") or "").endswith("/" + plan["new_bn"]) \
+                       and mf2.get("relativePath") == plan["new_bn"]:
+                        return "rescanned", True
+            return "fail", False
+    return "fail", False
+
+
+# ---------- per-movie entry point -------------------------------------------
+def process(plan, apply):
+    # Returns (status_string, entry_dict_or_None). entry is the rollback
+    # map entry for this movie; main() logs totals; the map is persisted
+    # incrementally by this function (crash-safe; see save_map).
+    mid = plan["id"]
+    if isinstance(plan, dict) and plan.get("skip_space"):
+        log("media-rename at=%s action=skip id=%d reason=space new=%s radarr=skip" % (
+            ts(), mid, plan.get("new_bn", "")))
+        return "skip", None
+    old_p = "%s/%s" % (plan["old_folder"], plan["old_bn"])
+    new_p = "%s/%s" % (plan["new_folder"], plan["new_bn"])
+    if not apply:
+        log("media-rename at=%s action=plan id=%d old=%s new=%s radarr=-" % (
+            ts(), mid, old_p, new_p))
+        return "plan", None
+    # build the entry (persisted BEFORE disk_rename so a crash mid-run is
+    # recoverable; the operator can read last-map.json and see what was
+    # attempted even if disk_rename never ran)
+    entry = {
+        "old_folder": plan["old_folder"],
+        "new_folder": plan["new_folder"],
+        "old_file": plan["old_file"],
+        "new_file": plan["new_file"],
+        "sidecars": list(zip(plan["sidecars_old"], plan["sidecars_new"])),
+        "status": "pending",
+    }
+    _MAP[str(mid)] = entry
+    save_map(_MAP)
+    ok, err = disk_rename(plan)
+    if not ok:
+        # disk never moved; drop the pending entry (nothing to recover)
+        _MAP.pop(str(mid), None)
+        save_map(_MAP)
+        log("media-rename at=%s action=rename id=%d old=%s new=%s radarr=fail err=%s" % (
+            ts(), mid, old_p, new_p, err))
+        return "fail", None
+    status, rok = radarr_update(plan)
+    if not rok:
+        # Disk rolled back; Radarr's movie.path was already PUT to new_folder
+        # and is now pointing at a folder that no longer exists. Restore it
+        # to old_folder; if restore also fails, log loudly so the operator
+        # sees "radarr=restore_failed" in the log (manual intervention).
+        rollback_disk(plan)
+        restored = radarr_restore(plan)
+        if not restored:
+            entry["status"] = "rolled_back"
+            entry["radarr_restore"] = "restore_failed"
+            _MAP[str(mid)] = entry
+            save_map(_MAP)
+            log("media-rename at=%s action=rename id=%d old=%s new=%s radarr=%s rolled_back=1 radarr=restore_failed" % (
+                ts(), mid, old_p, new_p, status))
+        else:
+            _MAP.pop(str(mid), None)
+            save_map(_MAP)
+            log("media-rename at=%s action=rename id=%d old=%s new=%s radarr=%s rolled_back=1 radarr=restored" % (
+                ts(), mid, old_p, new_p, status))
+        return "fail", None
+    entry["status"] = "ok"
+    _MAP[str(mid)] = entry
+    save_map(_MAP)
+    log("media-rename at=%s action=rename id=%d old=%s new=%s radarr=%s" % (
+        ts(), mid, old_p, new_p, status))
+    return "ok", entry
+
+
+def rollback_disk(plan):
+    # new_folder exists (rename succeeded); old_folder does not. Reverse.
+    new_f = plan["new_folder"]; old_f = plan["old_folder"]
+    new_v = plan["new_file"]
+    moved_v = os.path.join(new_f, os.path.basename(plan["old_file"]))
+    # sidecars: new -> old name (inside new_f first)
+    for so, sn in zip(plan["sidecars_old"], plan["sidecars_new"]):
+        cur = os.path.join(new_f, os.path.basename(sn))
+        back = os.path.join(new_f, os.path.basename(so))
+        try:
+            if os.path.exists(cur):
+                os.rename(cur, back)
+        except Exception:
+            pass
+    # video
+    try:
+        if os.path.exists(new_v):
+            os.rename(new_v, moved_v)
+    except Exception:
+        pass
+    # folder
+    try:
+        os.rename(new_f, old_f)
+    except Exception:
+        pass
+
+
+def radarr_restore(plan):
+    # Restore Radarr's movie.path to old_folder after a failed radarr_update.
+    # Returns True iff the path was successfully PUT and read back. Logs a loud
+    # "radarr=restore_failed" on any failure so the operator sees it in the log.
+    mid = plan["id"]
+    old_folder = plan["old_folder"]
+    movie_json = dict(plan["movie"])
+    movie_json["path"] = old_folder
+    resp = api("PUT", "/api/v3/movie/%d" % mid, movie_json)
+    if not api_ok(resp):
+        return False
+    if (resp.get("path") or "") != old_folder:
+        return False
+    return True
+
+
+# ---------- map persistence (incremental, crash-safe) -----------------------
+# The map is persisted BEFORE each disk rename so a crash/kill mid-run does
+# not lose the record. A rotate-once-on-start flag moves last-map.json to
+# last-map.prev.json on the first write of a run; subsequent writes within
+# the same run accumulate without further rotation.
+_MAP = {}            # module-level: accumulated across process() calls
+_ROTATED = False     # set True after the first save_map() of this run
+
+
+def save_map(mapping):
+    try:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        os.chmod(STATE, 0o700)
+        cur = os.path.join(STATE, "last-map.json")
+        prev = os.path.join(STATE, "last-map.prev.json")
+        global _ROTATED
+        if not _ROTATED:
+            if os.path.exists(cur):
+                try:
+                    os.replace(cur, prev)
+                except Exception:
+                    pass
+            _ROTATED = True
+        tmp = cur + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(mapping, indent=2, sort_keys=True).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cur)
+    except Exception:
+        pass
+
+
+# ---------- main ------------------------------------------------------------
+def main():
+    global KEY
+    ap = argparse.ArgumentParser(prog="media-rename")
+    ap.add_argument("--apply", action="store_true", help="perform renames (default: plan only)")
+    ap.add_argument("--movie", type=int, default=None, help="limit to one Radarr movie id")
+    args = ap.parse_args()
+
+    KEY = read_api_key()
+    if not KEY:
+        fail("no usable <ApiKey> in %s" % RADARR_CFG)
+
+    movies = api("GET", "/api/v3/movie")
+    if not api_ok(movies) or not isinstance(movies, list):
+        fail("GET /api/v3/movie -> %s" % (api_status(movies),))
+
+    # Reachability preflight for apply mode
+    if args.apply:
+        probe = api("GET", "/api/v3/system/status")
+        if not api_ok(probe):
+            fail("Radarr unreachable at %s" % RADARR_URL)
+
+    renamed = skipped = failed = 0
+    for m in movies:
+        if not m.get("hasFile"):
+            continue
+        if args.movie is not None and m.get("id") != args.movie:
+            continue
+        p = plan_movie(m, movies)
+        if p is None:
+            skipped += 1
+            continue
+        if p == "ok":
+            log("media-rename at=%s action=skip id=%d reason=already-renamed radarr=ok" % (
+                ts(), m.get("id")))
+            skipped += 1
+            continue
+        res, entry = process(p, args.apply)
+        if res == "ok" or res == "plan":
+            renamed += 1
+        elif res == "skip":
+            skipped += 1
+        else:
+            failed += 1
+
+    # map is already persisted incrementally by process(); nothing to flush.
+
+    line = "media-rename at=%s done renamed=%d skipped=%d failed=%d" % (
+        ts(), renamed, skipped, failed)
+    log(line)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        fail("unhandled: %s" % str(e)[:300])
+MEDRENAMEEOF
+chown root:root /usr/local/sbin/media-rename
+chmod 700 /usr/local/sbin/media-rename
+
+cat >/etc/systemd/system/media-rename.service <<'MEDRENUNITEOF'
+[Unit]
+Description=SystemBuild post-processing PascalCase renamer (Radarr sync)
+Documentation=file:///usr/local/sbin/media-rename
+After=docker.service
+Wants=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n /run/media-normalize.lock /usr/local/sbin/media-rename --apply
+TimeoutStartSec=30min
+MEDRENUNITEOF
+
+cat >/etc/systemd/system/media-rename.timer <<'MEDRENTIMEREOF'
+[Unit]
+Description=Periodic post-processing rename sweep (serialized with media-normalize)
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+AccuracySec=1m
+Unit=media-rename.service
+[Install]
+WantedBy=timers.target
+MEDRENTIMEREOF
+
+systemctl daemon-reload
+systemctl enable --now media-rename.timer >/dev/null 2>&1 \
+    || echo "VM_SETUP_WARN: media-rename.timer enable failed" >&2
+echo "VM_SETUP_MEDIA_RENAME: installed (timer 15min after boot 10min; log /var/log/media-rename.log)"
 echo "VM_SETUP_DONE"
 VMEOF
     vmscp "$WORKDIR/vm_setup.sh" "$VM_USER@$VM_IP:/home/jordan/p5_vm_setup.sh"

@@ -2784,6 +2784,131 @@ fi
 [ "$CHK_OK" -eq 1 ] && pass "G40 complete: fix 93 media-research timer, filter, command and key hygiene pinned"
 
 # ======================================================================
+section "G41 — 2026-12-04 D2b media-rename (in-VM PascalCase renamer: no-space paths, Radarr sync, shared lock, rollback)"
+CHK_OK=1
+# the renamer heredoc, its service and timer heredocs, extracted from the apply
+MN_PY="$(sed -n "/^cat >\/usr\/local\/sbin\/media-rename <<'MEDRENAMEEOF'\$/,/^MEDRENAMEEOF\$/p" "$APPLY")"
+MN_SVC="$(sed -n "/^cat >\/etc\/systemd\/system\/media-rename.service <<'MEDRENUNITEOF'\$/,/^MEDRENUNITEOF\$/p" "$APPLY")"
+MN_TIMER="$(sed -n "/^cat >\/etc\/systemd\/system\/media-rename.timer <<'MEDRENTIMEREOF'\$/,/^MEDRENTIMEREOF\$/p" "$APPLY")"
+MN_CODE="$(printf '%s\n' "$MN_PY" | grep -v '^[[:space:]]*#')"
+# fn_body NAME: the code-only body of one top-level python def in the renamer
+fn_body() { awk -v f="$1" 'index($0, "def " f "(") == 1 {on=1} on && /^def / && index($0, "def " f "(") != 1 {exit} on {print}' <<<"$MN_CODE"; }
+# 1. install: root:root 700, and the timer + service exist
+if grep -Fxq 'chown root:root /usr/local/sbin/media-rename' <<<"$(apply_code)" \
+   && grep -Fxq 'chmod 700 /usr/local/sbin/media-rename' <<<"$(apply_code)" \
+   && [ -n "$MN_PY" ]; then
+    pass "media-rename installed root:root 700 by the apply (chown + chmod)"
+else
+    fail "media-rename is not installed root:root 700 by the apply"
+    CHK_OK=0
+fi
+grep -Fxq 'OnUnitActiveSec=15min' <<<"$MN_TIMER" \
+    && grep -Fxq 'Unit=media-rename.service' <<<"$MN_TIMER" \
+    && grep -Fq 'systemctl enable --now media-rename.timer' <<<"$(apply_code)" \
+    && pass "media-rename.timer exists: OnUnitActiveSec=15min, activates media-rename.service, enabled" \
+    || { fail "media-rename.timer missing or OnUnitActiveSec is not 15min"; CHK_OK=0; }
+# 2. the SHARED lock: the same flock as media-normalize, never a private one
+grep -Fxq 'ExecStart=/usr/bin/flock -n /run/media-normalize.lock /usr/local/sbin/media-rename --apply' <<<"$MN_SVC" \
+    && pass "media-rename.service ExecStart uses the SHARED lock /run/media-normalize.lock" \
+    || { fail "media-rename.service does not run under flock -n /run/media-normalize.lock"; CHK_OK=0; }
+# 3. PascalCase is Unicode-aware and never emits a space
+if grep -Fq '_SPLIT_RE = re.compile(r"[\W_]+", re.UNICODE)' <<<"$MN_CODE" \
+   && grep -Fq 'words = [w for w in _SPLIT_RE.split(title) if w]' <<<"$MN_CODE"; then
+    pass "PascalCase transform splits on [\\W_]+ with re.UNICODE (accented letters survive)"
+else
+    fail "PascalCase transform is not the Unicode-aware [\\W_]+ / re.UNICODE split"
+    CHK_OK=0
+fi
+if grep -Fq '"".join(q.split())' <<<"$MN_CODE" \
+   && grep -Fq 'if " " in new_bn:' <<<"$MN_CODE" \
+   && grep -Fq 'plan.get("skip_space")' <<<"$MN_CODE" \
+   && grep -Fq '{"skip_space": True, "id": mid, "new_bn": new_bn}' <<<"$MN_CODE"; then
+    pass "no-space refusal present: quality whitespace stripped, a name with a space is skipped (skip_space)"
+else
+    fail "no-space refusal missing (a name with a space could be renamed)"
+    CHK_OK=0
+fi
+# 4. Radarr sync: PUT movie AND PUT moviefile, with the RescanMovie fallback
+RU="$(fn_body radarr_update)"
+if grep -Fq 'api("PUT", "/api/v3/movie/%d" % mid, movie_json)' <<<"$RU" \
+   && grep -Fq 'api("PUT", "/api/v3/moviefile/%d" % mfid, mf_json)' <<<"$RU"; then
+    pass "Radarr updated in radarr_update with PUT /api/v3/movie/<id> and PUT /api/v3/moviefile/<id>"
+else
+    fail "radarr_update does not PUT movie + PUT moviefile"
+    CHK_OK=0
+fi
+if grep -Fq 'api("POST", "/api/v3/command", {"name": "RescanMovie", "movieId": mid})' <<<"$MN_CODE" \
+   && [ "$(grep -c 'return _rescan_fallback(plan)' <<<"$RU")" -ge 2 ]; then
+    pass "RescanMovie fallback is reached from both a rejected moviefile PUT and a failed read-back"
+else
+    fail "RescanMovie fallback missing or not wired into radarr_update"
+    CHK_OK=0
+fi
+# 5. rescan verification requires BOTH the path (endswith) AND relativePath
+RF="$(fn_body _rescan_fallback)"
+if grep -Fq 'and (mf2.get("path") or "").endswith("/" + plan["new_bn"])' <<<"$RF" \
+   && grep -Fq 'and mf2.get("relativePath") == plan["new_bn"]' <<<"$RF" \
+   && grep -Fq 'rm.get("path") == plan["new_folder"]' <<<"$RF"; then
+    pass "rescan verification requires movie path, file path endswith AND relativePath"
+else
+    fail "rescan verification does not require both path endswith and relativePath"
+    CHK_OK=0
+fi
+grep -Fq '(resp_mf.get("relativePath") or "") == new_bn:' <<<"$RU" \
+    && pass "PUT moviefile read-back also requires relativePath" \
+    || { fail "PUT moviefile read-back does not check relativePath"; CHK_OK=0; }
+# 6. rollback: disk rollback and radarr_restore on failure
+PROC="$(fn_body process)"
+L_IFRANK="$(grep -n 'if not rok:' <<<"$PROC" | head -n1 | cut -d: -f1)"
+L_RESTORE="$(grep -n 'restored = radarr_restore(plan)' <<<"$PROC" | head -n1 | cut -d: -f1)"
+if [ -n "$L_IFRANK" ] && [ -n "$L_RESTORE" ] && [ "$L_IFRANK" -lt "$L_RESTORE" ] \
+   && grep -Fq 'rollback_disk(plan)' <<<"$PROC" \
+   && grep -Fq 'movie_json["path"] = old_folder' <<<"$(fn_body radarr_restore)" \
+   && grep -Fq 'os.rename(new_f, old_f)' <<<"$(fn_body disk_rename)" \
+   && grep -Fq 'os.rename(new_f, old_f)' <<<"$(fn_body rollback_disk)"; then
+    pass "rollback: radarr_restore + rollback_disk run on the failure branch; disk_rename undoes its own steps"
+else
+    fail "rollback missing (radarr_restore on failure, rollback_disk, or the disk_rename undo)"
+    CHK_OK=0
+fi
+# 7. the rollback map is persisted BEFORE the disk rename (code only)
+L_SAVE="$(grep -n 'save_map(_MAP)' <<<"$PROC" | head -n1 | cut -d: -f1)"
+L_DISK="$(grep -n 'ok, err = disk_rename(plan)' <<<"$PROC" | head -n1 | cut -d: -f1)"
+if [ -n "$L_SAVE" ] && [ -n "$L_DISK" ] && [ "$L_SAVE" -lt "$L_DISK" ]; then
+    pass "process() persists the rollback map (save_map) BEFORE disk_rename"
+else
+    fail "process() does not persist the rollback map before the disk rename (crash mid-run loses the record)"
+    CHK_OK=0
+fi
+# 8. the diag S11 no-space check and the phase7 S1 unit list
+if [ -f "$DIAG" ]; then
+    grep -Fq "sudo find /data/media/movies -path '*.trickplay/*' -prune -o -name '* *' -print" "$DIAG" \
+        && grep -Fq '[ "$MRNS" = "root:root 700" ]' "$DIAG" \
+        && grep -Fq '[ "$MRNT" = "active" ] && [ "$MRNE" = "enabled" ]' "$DIAG" \
+        && grep -Fq '[ "$SPCRC" != "0" ]' "$DIAG" \
+        && pass "diag S11 checks media-rename: 700 script, active+enabled timer, no-space find (fails closed)" \
+        || { fail "diag S11 media-rename / no-space checks missing or weakened"; CHK_OK=0; }
+else
+    fail "phase5_diag.sh not readable — cannot verify the media-rename diag checks"
+    CHK_OK=0
+fi
+if [ -f "$P7DIAG" ] && grep -Eq '^[[:space:]]*VM_UNITS=\(.*media-rename\.timer' "$P7DIAG"; then
+    pass "phase7 S1 lists media-rename.timer in the in-VM unit array"
+else
+    fail "phase7_diag.sh S1 VM_UNITS does not list media-rename.timer"
+    CHK_OK=0
+fi
+# 9. the offline suite pins the renamer's behaviour (102 checks, fake Radarr)
+if [ -f "$SCRIPT_DIR/tests/test_media_rename.py" ] \
+   && python3 "$SCRIPT_DIR/tests/test_media_rename.py" >/dev/null 2>&1; then
+    pass "offline suite tests/test_media_rename.py passes (PascalCase, Radarr sync, rollback, no space)"
+else
+    fail "tests/test_media_rename.py missing, gutted, or failing"
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G41 complete: media-rename install, shared lock, no-space refusal, Radarr sync, rollback and diag pinned"
+
+# ======================================================================
 echo
 echo "=============================================================="
 echo "=== Phase 5 guardrail test complete ==="

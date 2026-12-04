@@ -270,6 +270,28 @@ from active requests, never re-announced, and never flipped back. In Telegram,
 `/remove <title>` only prints these operator commands; the assistant has no sudo and
 never claims a deletion itself.
 
+### 3.10 `media-rename.timer` — PascalCase library names
+
+Every 15 minutes (first run 10 min after boot) `media-rename` renames any
+library film that is not already `Folder/Folder.Quality[.Proper].ext`, with no
+spaces: `Title (Year)` becomes `TitleYear`, and Radarr's movie and moviefile
+paths are updated to match. It shares `/run/media-normalize.lock` with the
+normalizer, so the two never run at once. Sidecars (Bazarr `.srt`) follow the
+video name.
+
+```bash
+sudo journalctl -u media-rename --no-pager -n 50     # the timer's runs
+sudo tail -n 20 /var/log/media-rename.log            # per-film decisions
+sudo cat /var/lib/media-rename/last-map.json         # old and new path per film (0600, dir 0700)
+```
+
+- The previous run's map is kept in `/var/lib/media-rename/last-map.prev.json`.
+- The renamer rolls back on its own when a step fails. It has **no** per-movie
+  rollback command. If one film must go back, stop and ask the owner; do not
+  move files or edit Radarr by hand.
+- **Never rename by hand; the renamer owns Radarr's path.** A manual `mv` or a
+  Radarr path edit leaves Radarr, Bazarr and Jellyfin pointing at different
+  places.
 
 ## 4. Common Failure Recovery Playbooks
 
