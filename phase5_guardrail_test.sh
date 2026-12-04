@@ -2694,6 +2694,96 @@ fi
 [ "$CHK_OK" -eq 1 ] && pass "G39 complete: fix 89 present"
 
 # ======================================================================
+section "G40 — 2026-12-04 fix 93 (daily missing-movie re-search: 04:00 timer, literal filter, key hygiene)"
+CHK_OK=1
+P7DIAG="$SCRIPT_DIR/phase7_diag.sh"
+# the re-search block, its timer/unit heredocs and its env heredoc, extracted
+# from the apply so every check below is scoped to THIS feature
+MR_BLOCK="$(sed -n '/^# ---- fix 93/,/VM_SETUP_MEDIA_RESEARCH/p' "$APPLY")"
+MR_CODE="$(printf '%s\n' "$MR_BLOCK" | grep -v '^[[:space:]]*#')"
+MR_TIMER="$(sed -n "/^cat >\/etc\/systemd\/system\/media-research.timer <<'MEDRESTIMEREOF'\$/,/^MEDRESTIMEREOF\$/p" "$APPLY")"
+MR_UNIT="$(sed -n "/^cat >\/etc\/systemd\/system\/media-research.service <<'MEDRESUNITEOF'\$/,/^MEDRESUNITEOF\$/p" "$APPLY")"
+MR_ENV="$(sed -n "/^cat >\/etc\/media-research.env <<'MEDRESEOF'\$/,/^MEDRESEOF\$/p" "$APPLY")"
+MR_ENV_BODY="$(printf '%s\n' "$MR_ENV" | sed '1d;$d')"
+# 1. schedule: exact unit lines inside the timer heredoc (not comments)
+grep -Fxq 'OnCalendar=*-*-* 04:00:00' <<<"$MR_TIMER" \
+    && pass "media-research timer unit: OnCalendar=*-*-* 04:00:00 (daily 04:00 UTC)" \
+    || { fail "media-research timer OnCalendar is not *-*-* 04:00:00"; CHK_OK=0; }
+grep -Fxq 'Persistent=true' <<<"$MR_TIMER" \
+    && pass "media-research timer unit: Persistent=true (missed 04:00 runs after boot)" \
+    || { fail "media-research timer Persistent=true missing"; CHK_OK=0; }
+grep -Fxq 'AccuracySec=1m' <<<"$MR_TIMER" \
+    && pass "media-research timer unit: AccuracySec=1m" \
+    || { fail "media-research timer AccuracySec=1m missing"; CHK_OK=0; }
+grep -Fxq 'Unit=media-research.service' <<<"$MR_TIMER" \
+    && pass "media-research timer activates media-research.service" \
+    || { fail "media-research timer Unit=media-research.service missing"; CHK_OK=0; }
+grep -Fq 'systemctl enable --now media-research.timer' <<<"$(apply_code)" \
+    && pass "apply enables and starts media-research.timer (enable --now)" \
+    || { fail "apply does not 'systemctl enable --now media-research.timer'"; CHK_OK=0; }
+# 2. runtime dir + single-instance lock on the oneshot service
+grep -Fxq 'RuntimeDirectory=media-research' <<<"$MR_UNIT" \
+    && grep -Fxq 'ExecStart=/usr/bin/flock -n /run/media-research/lock /usr/local/sbin/media-research' <<<"$MR_UNIT" \
+    && pass "media-research.service: RuntimeDirectory + flock -n /run/media-research/lock ExecStart" \
+    || { fail "media-research.service RuntimeDirectory or flock ExecStart missing"; CHK_OK=0; }
+# 3. the literal filter: only hasFile=false AND monitored=true titles are searched
+#    (whitespace may vary; the terms and the `if` position may not)
+if grep -Eq 'missing[[:space:]]*=[[:space:]]*\[m[[:space:]]+for[[:space:]]+m[[:space:]]+in[[:space:]]+movies[[:space:]]+if[[:space:]]+not[[:space:]]+m\["hasFile"\][[:space:]]+and[[:space:]]+m\["monitored"\]\]' <<<"$MR_CODE"; then
+    pass "re-search filter is literal: not hasFile AND monitored (unmonitored films never reach the command)"
+else
+    fail "re-search filter is not 'not m[\"hasFile\"] and m[\"monitored\"]' (deleted/unmonitored films could be re-searched)"
+    CHK_OK=0
+fi
+# 4. the search command: MoviesSearch with the exact ids, never MissingMoviesSearch
+grep -Fq '"name": "MoviesSearch"' <<<"$MR_CODE" \
+    && grep -Fq '"movieIds": sorted(now)' <<<"$MR_CODE" \
+    && pass "re-search command is MoviesSearch with the exact filtered movieIds (D1)" \
+    || { fail "re-search command is not MoviesSearch with the exact movieIds (D1)"; CHK_OK=0; }
+if grep -Fq 'MissingMoviesSearch' <<<"$MR_CODE"; then
+    fail "MissingMoviesSearch appears in the re-search code (D1 forbids it)"
+    CHK_OK=0
+else
+    pass "MissingMoviesSearch absent from the re-search code (D1)"
+fi
+# 5. API key: read at run time from radarr config.xml, never written to the env
+grep -Fq 'RADARR_CFG = "/data/config/radarr/config.xml"' <<<"$MR_CODE" \
+    && grep -Fq 'find(".//ApiKey")' <<<"$MR_CODE" \
+    && pass "Radarr API key is read at run time from /data/config/radarr/config.xml" \
+    || { fail "Radarr API key source is not /data/config/radarr/config.xml at run time"; CHK_OK=0; }
+MR_ENV_WANT="$(printf '%s\n%s' 'RADARR_URL=http://192.168.122.10:7878' 'MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json')"
+if [ -n "$MR_ENV" ] && [ "$MR_ENV_BODY" = "$MR_ENV_WANT" ] \
+   && ! grep -Eqi 'api|key|token|secret' <<<"$MR_ENV_BODY"; then
+    pass "/etc/media-research.env holds exactly RADARR_URL + the state path (no API key)"
+else
+    fail "/etc/media-research.env body is not exactly RADARR_URL + state path (key must not be written there)"
+    CHK_OK=0
+fi
+# 6. the phase5 diag S11 sub-check and the phase7 S1 unit list
+if [ -f "$DIAG" ]; then
+    grep -Fq 'systemctl is-active media-research.timer' "$DIAG" \
+        && grep -Fq 'systemctl is-enabled media-research.timer' "$DIAG" \
+        && grep -Fq 'systemctl cat media-research.timer' "$DIAG" \
+        && grep -Fq '[ "$MRCAL" = "OnCalendar=*-*-* 04:00:00" ]' "$DIAG" \
+        && grep -Fq '[ "$MRP" = "Persistent=yes" ] || [ "$MRP" = "Persistent=true" ]' "$DIAG" \
+        && grep -Fq '[ "$MRS" = "root:root 700" ]' "$DIAG" \
+        && grep -Fq '[ "$MRENV" = "root:root 600" ]' "$DIAG" \
+        && grep -Fq 'grep -qF -- "$K" /etc/media-research.env' "$DIAG" \
+        && grep -Fq 'echo LEAKED' "$DIAG" \
+        && pass "diag S11 checks media-research: 700 script, active+enabled timer, 04:00 OnCalendar, Persistent, 600 env, no key in env" \
+        || { fail "diag S11 media-research checks missing or weakened"; CHK_OK=0; }
+else
+    fail "phase5_diag.sh not readable — cannot verify the media-research diag checks"
+    CHK_OK=0
+fi
+if [ -f "$P7DIAG" ] && grep -Eq '^[[:space:]]*VM_UNITS=\(.*media-research\.timer' "$P7DIAG"; then
+    pass "phase7 S1 lists media-research.timer in the in-VM unit array"
+else
+    fail "phase7_diag.sh S1 VM_UNITS does not list media-research.timer"
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G40 complete: fix 93 media-research timer, filter, command and key hygiene pinned"
+
+# ======================================================================
 echo
 echo "=============================================================="
 echo "=== Phase 5 guardrail test complete ==="

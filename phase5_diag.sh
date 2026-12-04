@@ -857,6 +857,47 @@ PROBEEOF
             fi
         fi
     fi
+    # fix 93 — daily missing-movie re-search (media-research). Every value below
+    # fails CLOSED: an unreadable unit, env file or config.xml is a FAIL.
+    MRS="$(vmrun "sudo stat -c '%U:%G %a' /usr/local/sbin/media-research 2>/dev/null")"
+    [ "$MRS" = "root:root 700" ] && pass "media-research script root:root 700" \
+                                || fail "media-research script: ${MRS:-absent}"
+    MRT="$(vmrun 'systemctl is-active media-research.timer 2>/dev/null')"
+    MRE="$(vmrun 'systemctl is-enabled media-research.timer 2>/dev/null')"
+    [ "$MRT" = "active" ] && [ "$MRE" = "enabled" ] \
+        && pass "media-research.timer active + enabled" \
+        || fail "media-research.timer is-active='${MRT:-absent}' is-enabled='${MRE:-absent}' (want active + enabled)"
+    # the EFFECTIVE unit text (drop-ins included): exactly one OnCalendar line,
+    # and it must be the 04:00 UTC schedule; Persistent must be yes/true
+    MRC="$(vmrun 'systemctl cat media-research.timer 2>/dev/null')"
+    MRCAL="$(printf '%s\n' "$MRC" | grep -E '^OnCalendar=' || true)"
+    MRP="$(printf '%s\n' "$MRC" | grep -E '^Persistent=' || true)"
+    [ "$MRCAL" = "OnCalendar=*-*-* 04:00:00" ] && pass "media-research.timer OnCalendar = 04:00 UTC daily" \
+                                              || fail "media-research.timer OnCalendar is '${MRCAL:-unreadable}' (want exactly '*-*-* 04:00:00')"
+    { [ "$MRP" = "Persistent=yes" ] || [ "$MRP" = "Persistent=true" ]; } \
+        && pass "media-research.timer Persistent=yes (a missed 04:00 runs once after boot)" \
+        || fail "media-research.timer Persistent is '${MRP:-unreadable}' (want yes/true)"
+    MRENV="$(vmrun "sudo stat -c '%U:%G %a' /etc/media-research.env 2>/dev/null")"
+    [ "$MRENV" = "root:root 600" ] && pass "media-research.env root:root 600" \
+                                  || fail "media-research.env: ${MRENV:-absent}"
+    # defence in depth: the Radarr key is read at RUN time from config.xml and
+    # must never be copied into the env file. The comparison runs INSIDE the VM
+    # and only a word leaves it — the key itself is never printed.
+    MRKEY="$(vmrun 'sudo bash -s' 2>/dev/null <<'MRKEYEOF'
+[ -r /etc/media-research.env ] || { echo NOENV; exit 0; }
+K="$(sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' /data/config/radarr/config.xml 2>/dev/null | head -n1)"
+if [ -z "$K" ]; then echo NOKEY
+elif grep -qF -- "$K" /etc/media-research.env; then echo LEAKED
+else echo CLEAN; fi
+MRKEYEOF
+)"
+    case "$MRKEY" in
+        CLEAN)  pass "media-research.env holds no Radarr API key (key is read from config.xml at run time)" ;;
+        LEAKED) fail "media-research.env CONTAINS the Radarr API key (value not printed) — remove it" ;;
+        NOENV)  fail "media-research.env unreadable in the VM — key-leak check cannot run" ;;
+        NOKEY)  fail "no <ApiKey> in radarr config.xml — key-leak check cannot run" ;;
+        *)      fail "media-research key-leak check inconclusive (${MRKEY:-no output})" ;;
+    esac
 else
     note "S11 skipped (VM unreachable)"
 fi

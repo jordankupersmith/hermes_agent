@@ -58,7 +58,7 @@ one audio track / Spanish-only subtitles before it is served. See
 | `PROJECT_MEMORY.md` | The decision log. Numbered **fixes** (55–66 in phase 5) with symptom, root cause, evidence and lesson, plus the version-pairing invariant (§2a). |
 | `phase5_manual_steps.md` | The operator runbook for phase 5 (Step 10 is the first-run / day-2 book). |
 | `TODO.md` / `RESUME.md` | Backlog and the one-screen handoff that a fresh session reads first. |
-| `phase5_apply.sh` | Idempotent apply: compose, normalizer units, permissions, pins. Fail-closed. |
+| `phase5_apply.sh` | Idempotent apply: compose, normalizer units, daily re-search units (`media-research`), permissions, pins. Fail-closed. |
 | `phase5_diag.sh` | Read-only diagnostics (`VERIFY_FAILS=0` or it tells you why). |
 | `phase5_guardrail_test.sh` | The regression suite for the phase-5 scripts. |
 | `phase5_compose.yaml` | The stack definition (pinned images, VM-only port publishing, VPN kill switch). |

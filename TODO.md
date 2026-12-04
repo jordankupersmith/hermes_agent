@@ -192,7 +192,7 @@ Details: manual **Step 10** (10a–10i).
       candidates. Keep the VPN kill-switch and LAN isolation unchanged:
       indexers are reached from Prowlarr inside `media-vm`, never by exposing
       a new port.
-- [ ] **Daily 04:00 UTC re-search for missing movies, with a Telegram notice when one lands.**
+- [x] **Daily 04:00 UTC re-search for missing movies, with a Telegram notice when one lands.**
       Today a movie that returns 0 releases (e.g. *LA BOLA NEGRA* 2026) is only
       retried by hand: the assistant expires it after 48 h and stops looking, so a
       title that appears on an indexer a week later is never picked up. Add a
@@ -217,6 +217,16 @@ Details: manual **Step 10** (10a–10i).
       Evidence it is needed: the exact case already happened. *LA BOLA NEGRA* had 0
       releases on 2026-12-02 and was on YTS about 19 h later, on 2026-12-03, where
       Radarr found it with no human action.
+      **Done 2026-12-04 — fix 93 (built; offline tests green; live apply/diag pending the owner).**
+      `media-research` (stdlib Python, in `media-vm`) runs from `media-research.timer`
+      at 04:00 UTC (`Persistent=true`, `flock`). It lists `/api/v3/movie`, keeps only
+      `hasFile=false` and `monitored=true`, and issues ONE `MoviesSearch` with the exact
+      sorted ids (D1: not `MissingMoviesSearch`). Radarr-only titles are logged only (D2):
+      no Telegram notice and no bot token copied into the VM; the fix-92B reconciler still
+      announces `media_requests` rows. The API key is read at runtime from Radarr's
+      `config.xml`, never stored. State in `/var/lib/media-research/state.json` gives
+      `landed`/`still` counts per run. Gates: `tests/test_media_research.py` (57 checks),
+      guardrail G40 (22 mutations), `phase5_diag.sh` S11 timer checks.
 - [ ] **A supported deletion path, so removing a title cannot leave the stack lying to itself.**
       Owner request 2026-12-03, after deleting *Ferris Bueller's Day Off* (Radarr
       id 2) and *The Breakfast Club* (id 3) by hand to free space: the files went

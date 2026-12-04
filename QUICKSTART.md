@@ -65,6 +65,7 @@ sudo bash /usr/local/sbin/phase5/phase5_apply.sh
 ```
 
 Expect 10–20 minutes on first run (apt, image download, VM boot, docker pulls).
+It also installs the in-VM `media-normalize` units and the `media-research.timer` (daily 04:00 UTC re-search of missing movies).
 The script is idempotent — re-running converges to the same state.
 
 **Before running:** put real VPN credentials in `/etc/media-vm/vpn.env` (see

@@ -1793,6 +1793,227 @@ systemctl enable --now media-normalize.timer >/dev/null 2>&1 \
 systemctl enable --now media-normalize.path >/dev/null 2>&1 \
     || echo "VM_SETUP_WARN: media-normalize.path enable failed" >&2
 echo "VM_SETUP_MEDIA_NORMALIZE: installed (timer 10min + path unit; log /var/log/media-normalize.log)"
+
+# ---- fix 93 — daily 04:00 UTC re-search for missing monitored movies -------
+# Radarr's RSS sync only sees NEW releases. A title that returns 0 releases
+# on the day it was requested (*LA BOLA NEGRA* 2026: 0 releases 2026-12-02,
+# on YTS ~19 h later) is never searched again once the assistant's request
+# expires — nobody asks twice. One MoviesSearch per missing monitored title
+# per day closes that hole for exactly ONE API call; the landing notice is
+# the existing fix-92B reconciler's job ("Lista para ver" when hasFile).
+# D1 (2026-12-04): the command is `MoviesSearch` with the EXACT filtered ids,
+# never `MissingMoviesSearch` — the exact set must be ours, loggable and
+# unit-testable.
+# D2 (2026-12-04): movies added straight into Radarr have no media_requests
+# row and therefore no chat; they are LOGGED here, not announced to a
+# recipient that does not exist. No bot token is copied into the VM.
+# The filter is the security property: `not hasFile and monitored` excludes
+# the two deleted films (monitored=false on purpose, 2026-12-03) and any
+# future unmonitored title BY CONSTRUCTION; it is kept LITERAL in the code
+# so it cannot drift into "every missing file is a fault".
+# The Radarr API key is read at RUNTIME from /data/config/radarr/config.xml
+# (root-only, the same source the host-side harvest greps) and is NEVER
+# copied into an env file, stdout, stderr, the log or the state: error lines
+# carry the URL PATH and the HTTP status only, never headers, never the key.
+cat >/etc/media-research.env <<'MEDRESEOF'
+RADARR_URL=http://192.168.122.10:7878
+MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json
+MEDRESEOF
+chown root:root /etc/media-research.env
+chmod 600 /etc/media-research.env
+
+cat >/usr/local/sbin/media-research <<'MEDRESEOF'
+#!/usr/bin/env python3
+# fix 93 — daily missing-movie re-search (why: block comment in
+# phase5_apply.sh). Stdlib only. Every failure path exits non-zero WITHOUT
+# advancing the state, so a broken night can never invent a "landed".
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+LOG = "/var/log/media-research.log"
+RADARR_CFG = "/data/config/radarr/config.xml"
+RADARR_URL = (os.environ.get("RADARR_URL") or "").rstrip("/")
+STATE = os.environ.get("MEDIA_RESEARCH_STATE") or "/var/lib/media-research/state.json"
+
+
+def append_log(line):
+    # root-owned log created 0600 — the same discipline as every other unit
+    # log in this stack — and the same line on stdout so the journal has it.
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (line + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def fail(msg):
+    # error line goes to the log AND stderr. msg carries a URL PATH and/or an
+    # HTTP status — never a header, never the key (it lives only in the
+    # X-Api-Key header inside api(), and the URL itself is key-free).
+    line = "media-research error at=%s msg=%s" % (
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg)
+    try:
+        append_log(line)
+    except Exception:
+        pass
+    sys.stderr.write(line + "\n")
+    sys.exit(1)
+
+
+def sanitize(title):
+    # one line per run is the log format: a newline inside a Radarr title
+    # would forge extra log lines, so ALL whitespace collapses to one space
+    return " ".join(str(title).split())
+
+
+def read_api_key():
+    # parse <ApiKey> out of Radarr's own root-only config.xml; the key exists
+    # only inside this process
+    try:
+        el = ET.parse(RADARR_CFG).getroot().find(".//ApiKey")
+    except Exception:
+        return None
+    if el is None or not (el.text or "").strip():
+        return None
+    return el.text.strip()
+
+
+def load_state():
+    # the PREVIOUS run's id -> title map. Unreadable/corrupt state is treated
+    # as a first run (landed=0 still=0) rather than crashing the search.
+    try:
+        with open(STATE, "rb") as fh:
+            d = json.loads(fh.read().decode("utf-8"))
+        if isinstance(d, dict):
+            return {int(k): sanitize(v) for k, v in d.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_state(mapping):
+    # atomic write (tmp + rename), dir 0700 / file 0600. The state ONLY ever
+    # advances after a fully successful run — this is the last statement.
+    try:
+        d = os.path.dirname(STATE)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        tmp = STATE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(mapping).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, STATE)
+    except Exception:
+        fail("cannot write state %s" % STATE)
+
+
+def api(method, path, payload=None):
+    # the ONLY place the key is used: as a request header. Failures report
+    # the URL PATH and the HTTP status; the raw exception text is never
+    # printed (it could embed the full URL, and there is no reason to).
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"X-Api-Key": KEY}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        req = urllib.request.Request(RADARR_URL + path, data=data,
+                                     headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        fail("%s %s -> HTTP %d" % (method, path, e.code))
+    except Exception:
+        fail("%s %s -> unreachable (radarr down?)" % (method, path))
+
+
+def main():
+    if not RADARR_URL:
+        fail("RADARR_URL not set (check /etc/media-research.env)")
+    movies = api("GET", "/api/v3/movie")
+    if not isinstance(movies, list):
+        fail("GET /api/v3/movie -> unexpected payload (not a list)")
+    # THE filter, literal on purpose: only titles Radarr is watching AND does
+    # not have are searched. An unmonitored missing file is NOT a fault, and
+    # it must never reach the search command.
+    try:
+        missing = [m for m in movies if not m["hasFile"] and m["monitored"]]
+        now = {int(m["id"]): sanitize(m.get("title") or m.get("sortTitle") or m["id"])
+               for m in missing}
+    except (KeyError, TypeError, ValueError):
+        fail("GET /api/v3/movie -> unexpected payload (no hasFile/monitored/id)")
+    cmd_id = "-"
+    if missing:
+        # exactly ONE API call per run, with the exact filtered ids
+        resp = api("POST", "/api/v3/command",
+                   {"name": "MoviesSearch", "movieIds": sorted(now)})
+        if not isinstance(resp, dict) or resp.get("id") is None:
+            fail("POST /api/v3/command -> no command id in response")
+        cmd_id = resp["id"]
+    prev = load_state()
+    # landed/still come from the PREVIOUS run's state (the set searched that
+    # night), so a title that landed overnight is reported with no extra call
+    landed = sorted(i for i in prev if i not in now)
+    still = sorted(i for i in prev if i in now)
+    line = "media-research at=%s missing=%d ids=%s command=%s landed=%d still=%d" % (
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        len(missing),
+        ",".join("%d:%s" % (i, now[i]) for i in sorted(now)) or "-",
+        cmd_id, len(landed), len(still))
+    append_log(line)
+    save_state(now)   # advance only here: GET ok AND POST ok (or nothing to do)
+
+
+try:
+    KEY = read_api_key()
+except Exception:
+    KEY = None
+if not KEY:
+    fail("no usable <ApiKey> in %s (radarr first-boot config not written yet?)" % RADARR_CFG)
+main()
+MEDRESEOF
+chown root:root /usr/local/sbin/media-research
+chmod 700 /usr/local/sbin/media-research
+
+cat >/etc/systemd/system/media-research.service <<'MEDRESUNITEOF'
+[Unit]
+Description=SystemBuild daily missing-movie re-search (Radarr MoviesSearch)
+Documentation=file:///usr/local/sbin/media-research
+After=docker.service
+Wants=docker.service
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/media-research.env
+RuntimeDirectory=media-research
+ExecStart=/usr/bin/flock -n /run/media-research/lock /usr/local/sbin/media-research
+MEDRESUNITEOF
+
+cat >/etc/systemd/system/media-research.timer <<'MEDRESTIMEREOF'
+[Unit]
+Description=Daily 04:00 UTC missing-movie re-search (Persistent: runs once after a missed 04:00)
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+AccuracySec=1m
+Unit=media-research.service
+[Install]
+WantedBy=timers.target
+MEDRESTIMEREOF
+
+systemctl daemon-reload
+systemctl enable --now media-research.timer >/dev/null 2>&1 \
+    || echo "VM_SETUP_WARN: media-research.timer enable failed" >&2
+echo "VM_SETUP_MEDIA_RESEARCH: installed (timer daily 04:00 UTC; log /var/log/media-research.log)"
 echo "VM_SETUP_DONE"
 VMEOF
     vmscp "$WORKDIR/vm_setup.sh" "$VM_USER@$VM_IP:/home/jordan/p5_vm_setup.sh"

@@ -191,6 +191,26 @@ Target state after an import: `audio=1`, subtitles only `spa`, and a hardlink
 count above 1 (same inode as the torrent copy) or a single full copy after a
 normalize. A non-Spanish subtitle means the policy was not applied.
 
+### 3.7a `media-research.timer` — daily re-search of missing movies
+
+Runs `/usr/local/sbin/media-research` inside `media-vm` at **04:00 UTC** daily
+(`Persistent=true`, `flock` so runs cannot overlap). It lists Radarr movies with
+`hasFile=false` and `monitored=true`, then sends ONE `MoviesSearch` command with
+those exact ids. If none are missing it logs and exits. Radarr-only titles are logged
+only (no Telegram notice in v1). Each run writes one line to the journal and to
+`/var/log/media-research.log`, with `missing`, `ids`, `command`, `landed` and `still`.
+
+```bash
+sudo journalctl -u media-research                        # run history (media-vm)
+sudo tail -n 20 /var/log/media-research.log              # last structured lines
+systemctl list-timers media-research.timer               # next/last run
+```
+
+Do not add the Radarr API key to `/etc/media-research.env` (the key is read at
+runtime from Radarr's `config.xml`). Do not re-monitor films you deleted on purpose
+(*Ferris Bueller's Day Off*, *The Breakfast Club*); the `monitored=true` filter
+keeps them out, and that is the intended state.
+
 ### 3.8 Telegram assistant entry (`media_assistant.py`)
 
 The assistant reads `/opt/media-assistant/.env`, which has the keys listed in
@@ -351,9 +371,9 @@ Work through the chain in this order:
 5. A title you re-searched by hand needs no database edit. Once Radarr reports
    the file, the assistant reconciles its `expired` request to `ready` and sends
    *Lista para ver* on its next sweep (fix 92B).
-6. **Not yet implemented:** a daily 04:00 UTC re-search of every still-missing
-   movie (open item in `TODO.md`). Until it exists, a title with zero releases is
-   retried only by hand.
+6. **Daily re-search (fix 93):** `media-research.timer` re-searches every still-missing
+   monitored movie at 04:00 UTC (§3.7a). Live apply/diag verification is pending the
+   owner; until then, treat a title with zero releases as retried only by hand.
 
 ## 5. Mandatory Change Protocol (AGENTS.md Rule 3)
 
