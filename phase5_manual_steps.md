@@ -1379,6 +1379,37 @@ search. Four preconditions, all inside Radarr/Jellyseerr:
    Verify the sync landed: indexer count in Radarr equals the number of enabled
    Prowlarr indexers.
 
+    **Adding indexers: `prowlarr_admin.sh` (2026-12-04, root, plan by default).**
+    Run it from the repo as `sudo bash prowlarr_admin.sh <mode>`:
+    `--status` (indexers, apps, sync state), `--candidates` (definitions Prowlarr
+    ships), `--test <definition>` (live test, writes nothing), `--add <definition>`
+    (plan; add `--apply` to write), `--sync` (ApplicationIndexerSync). The API key
+    is harvested from `/opt/media-assistant/.env` (never printed; `BASE` may be
+    overridden). `--apply` first saves the pre-change indexer JSON to
+    `/var/backups/phase5/` (mode 0600), then reads the new indexer back, checks the
+    name, and only then syncs to Radarr. Rollback for an added indexer is
+    `DELETE /api/v1/indexer/<id>` on Prowlarr.
+
+    Live result 2026-12-04: **Knaben** added (Prowlarr id 3, `https://knaben.org/`,
+    app profile 1, priority 25, enabled). Sync completed and Radarr now sees three
+    indexers: The Pirate Bay, YTS, Knaben. Prowlarr's interactive search for Knaben
+    returned results. *LA BOLA NEGRA* already has a file (WEBRip-1080p), so Radarr
+    rejects its release list with `Existing file meets cutoff`; that is expected,
+    not a coverage gap. **Torrent9** tested green and was **not** added; the owner
+    can run `sudo bash prowlarr_admin.sh --add torrent9 --apply`.
+
+    **Spanish and arthouse coverage (findings, 2026-12-04):**
+    - Prowlarr 1.32.2 ships **no** definitions for MejorTorrent, DonTorrent,
+      EliteTorrent or DivxTotal.
+    - Arthouse trackers (RuTracker, CinemaZ, Secret Cinema, Cinematik, Karagarga,
+      PTP) have definitions but need **owner accounts**. Enter credentials in the
+      Prowlarr UI (*Indexers → Add Indexer*, then Test); the script does not take
+      or store them. Signup notes: `tracker-signup-guide.md`.
+    - Many public definitions are behind Cloudflare and need FlareSolverr. It is
+      **deferred** (TODO P2): no proxy was added and no check was weakened.
+    - Indexers are reached from Prowlarr inside `media-vm`; no port, VPN or
+      firewall setting was changed.
+
 3. **Root folder + hardlinks.** Radarr → *Settings → Media Management*: root
    folder `/data/media/movies`, **Use Hardlinks instead of Copy** on.
 

@@ -74,7 +74,7 @@ one audio track / Spanish-only subtitles before it is served. See
 | `OPERATIONS.md` | Day-2 operator runbook: post-reboot check, playback triage, helper cheat sheet, failure playbooks, change protocol, split-host migration, policy reconstruction, secret hygiene. |
 | `vpn.env.example`, `media-assistant.env.example`, `litellm-hermes.env.example` | Sanitized env templates (placeholders only). Copy, fill on the host, never commit the real file. |
 | `skills/go-model-router/` | The `go-model-router` skill (model routing spec). Lives in the global OpenCode config (`~/.config/opencode/skills/go-model-router/`), not in this repo; referenced by AGENTS.md Rule 4. |
-| `qbt_admin.sh`, `jellyfin_admin.sh`, `bazarr_policy.sh`, `bazarr_status.sh`, `library_status.sh`, `check_normalize.sh`, `diagnose_*.sh` | Day-2 helpers. Each has a header explaining what it will and will not touch. |
+| `qbt_admin.sh`, `prowlarr_admin.sh`, `jellyfin_admin.sh`, `bazarr_policy.sh`, `bazarr_status.sh`, `library_status.sh`, `check_normalize.sh`, `diagnose_*.sh` | Day-2 helpers. Each has a header explaining what it will and will not touch. |
 | `media_remove.sh` (+ `jellyfin_admin.sh --remove-item`) | Day-2 safe removal of one movie through Radarr, qBittorrent, Jellyfin and the assistant. Plan by default; never a bare `rm`. See `OPERATIONS.md` §3.9. |
 | `tests/` | **Offline** mock suites for the helpers — no VM, no network, no credentials. |
 

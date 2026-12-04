@@ -179,7 +179,16 @@ Details: manual **Step 10** (10a–10i).
       port 37686 (2026-11-26), qBt `Connected` (not `Firewalled`), DHT 300 nodes,
       listening port 37686, UPnP/NAT-PMP off, category path on disk. Established-peer
       proof remains passive (next real download). Closed.
-- [ ] **Add more torrent trackers (indexer coverage).**
+- [x] **Add more torrent trackers (indexer coverage).** **Done 2026-12-04 (item 3; offline green, Knaben live).**
+      `prowlarr_admin.sh` (root, plan by default) added **Knaben** (Prowlarr id 3,
+      `https://knaben.org/`, enabled); ApplicationIndexerSync done; Radarr now sees
+      3 indexers (The Pirate Bay, YTS, Knaben). Torrent9 tested green, not added
+      (owner: `prowlarr_admin.sh --add torrent9 --apply`). Findings: Prowlarr 1.32.2
+      has **no** Spanish definitions (MejorTorrent, DonTorrent, EliteTorrent,
+      DivxTotal); arthouse trackers need **owner accounts** (RuTracker, CinemaZ,
+      Secret Cinema, Cinematik, Karagarga, PTP); FlareSolverr **deferred** (P2).
+      Gates: `tests/test_prowlarr_admin.py` 95 checks, 0 XFAIL. Manual 10a.2.
+      Original scope note retained:
       Prowlarr currently feeds Radarr/Sonarr from only two public indexers:
       The Pirate Bay and YTS. A brand-new 2026 Spanish title
       (*LA BOLA NEGRA*, TMDb 1422041) returned **0 releases** from that pair,
@@ -268,7 +277,7 @@ Details: manual **Step 10** (10a–10i).
       "hasFile=false implies monitored=false" would be wrong — a legitimately wanted
       movie is exactly that state while it waits.
       Deletion must never be a bare `rm`: that is what produced this item.
-      Expose it to Hermes as one tool with an explicit confirmation step: a cheap
+      state drift a script should own.
       Owner request 2026-12-02: library files and folders should use camelCase
       with no spaces instead of today's `Title Case (Year)` + ` Bluray-1080p`
       form (e.g. `Broken Flowers (2005)/Broken Flowers (2005) Bluray-1080p.mp4`).
